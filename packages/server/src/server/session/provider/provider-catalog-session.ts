@@ -207,6 +207,41 @@ export class ProviderCatalogSession {
     const cwd = resolveCatalogRequestCwd(msg.cwd);
     const fetchedAt = new Date().toISOString();
 
+    // A role-scoped lookup must execute the provider under that role's
+    // isolated home. Do not read the shared snapshot: it may have been built
+    // with another role's credentials/configuration.
+    if (msg.role) {
+      try {
+        const models = await this.providerSnapshotManager.listModels({
+          cwd,
+          provider: msg.provider,
+          role: msg.role,
+          wait: true,
+        });
+        this.host.emit({
+          type: "list_provider_models_response",
+          payload: {
+            provider: msg.provider,
+            models,
+            error: null,
+            fetchedAt: new Date().toISOString(),
+            requestId: msg.requestId,
+          },
+        });
+      } catch (error) {
+        this.host.emit({
+          type: "list_provider_models_response",
+          payload: {
+            provider: msg.provider,
+            error: getErrorMessage(error),
+            fetchedAt,
+            requestId: msg.requestId,
+          },
+        });
+      }
+      return;
+    }
+
     const entry = await this.getProviderSnapshotEntryForRead(cwd, msg.provider);
 
     if (!entry) {

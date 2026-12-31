@@ -274,6 +274,41 @@ describe("ProviderCatalogSession", () => {
     expect(response?.payload.models?.map((model) => model.id)).toEqual(["gpt-5.4"]);
   });
 
+  it("routes role-scoped model lists through the runtime catalog path", async () => {
+    const listModels = vi.fn(async () => [
+      { provider: "codex" as const, id: "lead-model", label: "Lead model" },
+    ]);
+    const getSnapshot = vi.fn(() => createProviderSnapshot([]));
+    const { subsystem, emitted } = makeSubsystem({
+      snapshot: { listModels, getSnapshot },
+    });
+
+    await subsystem.handleListProviderModelsRequest({
+      type: "list_provider_models_request",
+      provider: "codex",
+      role: "lead",
+      cwd: "/tmp/project",
+      requestId: "m-lead",
+    });
+
+    expect(listModels).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "codex",
+        role: "lead",
+        cwd: expect.any(String),
+        wait: true,
+      }),
+    );
+    expect(getSnapshot).not.toHaveBeenCalled();
+    const response = findByType(emitted, "list_provider_models_response");
+    expect(response?.payload).toMatchObject({
+      provider: "codex",
+      models: [{ id: "lead-model" }],
+      error: null,
+      requestId: "m-lead",
+    });
+  });
+
   it("preserves missing cwd as the semantic global snapshot for model list reads", async () => {
     const getSnapshot = vi.fn(() =>
       createProviderSnapshot([{ provider: "codex", status: "loading", enabled: true }]),

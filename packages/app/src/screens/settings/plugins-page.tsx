@@ -164,7 +164,7 @@ function PluginRow({
   )}`;
   return (
     <SettingsRow
-      label={plugin.id}
+      label={plugin.name || plugin.id}
       labelAccessory={statusBadge}
       hint={hint}
       error={clientError ?? plugin.error}

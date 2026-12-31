@@ -852,6 +852,7 @@ interface PluginHookAgent {
   provider: string;
   cwd: string;
   title: string | null;
+  lastUserMessageAt?: string | null;
 }
 
 interface PluginHookWorkspace {
@@ -868,6 +869,10 @@ type PluginTurnOutcome =
   | { kind: "canceled"; reason: string };
 ```
 
+`lastUserMessageAt` is captured with the lifecycle event. Older hosts omit it.
+Use the captured value to bind asynchronous analysis or owner review to its input;
+refreshing the agent later may already return a newer prompt.
+
 | Field        | Shape / meaning                                                                                       |
 | ------------ | ----------------------------------------------------------------------------------------------------- |
 | `turnId`     | Provider-reported `string` or `null`; can repeat after a session reopens                              |
@@ -878,11 +883,12 @@ type PluginTurnOutcome =
 
 ### Before hooks
 
-| Name                 | Request fields                                                          | Editable                                |
-| -------------------- | ----------------------------------------------------------------------- | --------------------------------------- |
-| `agent.create`       | `config`, optional `env`                                                | Public agent config except `cwd`; `env` |
-| `agent.session_open` | `agentId`, `workspaceId`, `provider`, `cwd`, `reason`, `purpose`, `env` | Only `env`                              |
-| `workspace.create`   | `source`, optional `title`, `firstAgentContext`                         | Entire explicit creation request        |
+| Name                 | Request fields                                                                                                                                          | Editable                                |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| `agent.create`       | `config`, optional `env`                                                                                                                                | Public agent config except `cwd`; `env` |
+| `agent.session_open` | `agentId`, `workspaceId`, `provider`, `cwd`, `reason`, `purpose`, `env`, optional `featureValues`, `launchArgs`, `skillPolicy`, `overmindOrchestration` | `env`, `launchArgs`, `skillPolicy`      |
+| `provider.catalog`   | `provider`, optional `cwd`, `role`, `env`, `providerOptions`                                                                                            | `providerOptions`, `env`                |
+| `workspace.create`   | `source`, optional `title`, `firstAgentContext`                                                                                                         | Entire explicit creation request        |
 
 **`agent.create.config`** uses `AgentSessionConfig`:
 
@@ -897,6 +903,12 @@ type PluginTurnOutcome =
 
 **`agent.session_open` request example:**
 
+`overmindOrchestration: true` is read-only host context. It means the daemon enforces
+Overmind provider identity, direct Supervisor–Lead–Peer parent links, workspace placement,
+tool authority and message provenance. A plugin must require it before enabling that
+orchestration feature. Package version numbers and the presence of `launchArgs` alone
+do not establish this capability. Reloading a plugin cannot add daemon enforcement.
+
 ```json
 {
   "agentId": "agent-123",
@@ -909,12 +921,18 @@ type PluginTurnOutcome =
 }
 ```
 
-| Field         | Values                                                                                                                  |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `workspaceId` | String or `null`                                                                                                        |
-| `reason`      | `create`, `resume`, `refresh`, `import`                                                                                 |
-| `purpose`     | `interactive`, `history`                                                                                                |
-| `env`         | Launch override map; excludes the daemon's inherited environment. Replace the map to add, replace, or remove overrides. |
+| Field           | Values                                                                                                                                                                   |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `workspaceId`   | String or `null`                                                                                                                                                         |
+| `reason`        | `create`, `resume`, `refresh`, `import`                                                                                                                                  |
+| `purpose`       | `interactive`, `history`                                                                                                                                                 |
+| `env`           | Launch override map; excludes the daemon's inherited environment. Replace the map to add, replace, or remove overrides.                                                  |
+| `featureValues` | Read-only persisted agent feature values supplied so a hook can restore role-scoped launch environment on resume or refresh.                                             |
+| `launchArgs`    | Runtime-only provider arguments; use arguments supported by the selected provider.                                                                                       |
+| `skillPolicy`   | Optional `{ allowed: string[], denied: string[] }` glob policy. Deny rules win; an empty allowlist denies every skill. Applies to native and HTTP Paseo tool registries. |
+
+Role-scoped `providers.listModels(provider, { role })` requests run `provider.catalog` before
+fetching a fresh catalog. Their environment and options stay separate from the shared catalog cache.
 
 ### Ordering and returned values
 
@@ -923,7 +941,7 @@ Creation request
   → agent.create hooks (plugin-ID order; registration order within each plugin)
   → resolve defaults and validate provider configuration
   → derive launch configuration with Paseo runtime tools and daemon prompt
-  → agent.session_open hooks (same ordering; env only)
+  → agent.session_open hooks (same ordering; env, launch arguments, skill policy)
   → set PASEO_AGENT_ID and PASEO_AGENT_CWD
   → open provider session and save agent configuration
 ```

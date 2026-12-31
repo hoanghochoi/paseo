@@ -21,11 +21,15 @@ export function features(config: AgentSessionConfig): AgentFeature[] {
     },
   ];
 }
-export function permissionRules(config: AgentSessionConfig): PermissionRuleset {
+export function permissionRules(
+  config: AgentSessionConfig,
+  launch?: AgentLaunchContext,
+): PermissionRuleset {
   const rules =
     buildOpenCodePermissionRules(
       OpenCodeProviderOptionsSchema.parse(config.providerOptions ?? {}),
       undefined,
+      launch,
     ) ?? [];
   const grants: PermissionRuleset = (config.toolPolicy?.preapproved ?? []).map((grant) => ({
     action: `${grant.server.replace(/[^a-zA-Z0-9_-]/g, "_")}_${grant.tool.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
@@ -50,7 +54,21 @@ export async function applyResumeOverrides(
   client: V2Api,
   info: SessionInfo,
   overrides?: Partial<AgentSessionConfig>,
+  launch?: AgentLaunchContext,
 ) {
+  if (launch?.env?.OVERMIND_ROLE) {
+    await client.session.update({
+      sessionID: info.id,
+      permissions: permissionRules(
+        {
+          ...overrides,
+          provider: "opencode",
+          cwd: overrides?.cwd ?? "",
+        },
+        launch,
+      ),
+    });
+  }
   if (overrides?.modeId) {
     await client.session.switchAgent({
       sessionID: info.id,

@@ -1,4 +1,5 @@
 import type { WaitForFinishResult } from "@getpaseo/client/internal/daemon-client";
+import { assertOvermindPeerTask, assertOvermindPrompt, overmindRole } from "./overmind-policy.js";
 import {
   prepareAgentMessage,
   type AgentPromptSource,
@@ -33,6 +34,7 @@ export type AgentRunController = Pick<
   | "streamAgent"
 > & {
   reloadAgentSession(agentId: string): Promise<unknown>;
+  waitForAgentEvent?: AgentManager["waitForAgentEvent"];
 };
 
 export interface StartAgentRunOptions {
@@ -108,6 +110,15 @@ export async function startAgentRun(
   options?: StartAgentRunOptions,
 ): Promise<{ disposition: PromptDispatchDisposition }> {
   const snapshot = agentManager.getAgent(agentId);
+  if (snapshot) assertOvermindPrompt(snapshot, prompt, (id) => agentManager.getAgent(id));
+  if (snapshot)
+    await assertOvermindPeerTask(
+      snapshot.config,
+      snapshot.workspaceId,
+      snapshot.labels,
+      prompt,
+      (id) => agentManager.getAgent(id),
+    );
   logger.trace(
     {
       agentId,
@@ -221,6 +232,7 @@ export async function unarchiveAgentState(
 }
 
 export interface SendPromptToAgentParams {
+  agentMessages?: AgentMessageDelivery;
   onDispatch?: StartAgentRunOptions["onDispatch"];
   agentManager: AgentManager;
   agentStorage: AgentStorage;
@@ -230,6 +242,8 @@ export interface SendPromptToAgentParams {
   source?: AgentPromptSource;
   messageId?: string;
   activeTurnBehavior?: ActiveTurnBehavior;
+  /** Wait for a busy recipient and keep the eventual dispatch non-steering. */
+  queueIfBusy?: boolean;
   runOptions?: AgentRunOptions;
   /** Optional mode to set on the agent before the run starts. */
   sessionMode?: string;
@@ -323,13 +337,69 @@ export async function sendPromptToAgent(
 ): Promise<{ disposition: PromptDispatchDisposition }> {
   const source = await resolvePromptSource(params.source, params.agentManager, params.agentStorage);
   const delivery = prepareAgentMessage(params.prompt, source, params.messageId);
+  const onHumanPeerDispatch = !source ? await prepareHumanPeerNotice(params) : undefined;
   return sendPreparedPromptToAgent({
     ...params,
     prompt: delivery.prompt,
+    onDispatch: (disposition) => {
+      onHumanPeerDispatch?.(disposition);
+      params.onDispatch?.(disposition);
+    },
     runOptions: delivery.messageId
       ? { ...params.runOptions, clientMessageId: delivery.messageId }
       : params.runOptions,
   });
+}
+
+async function prepareHumanPeerNotice(params: SendPromptToAgentParams) {
+  const target = params.agentManager.getAgent(params.agentId);
+  const record = target ? undefined : await params.agentStorage.get(params.agentId);
+  const config = target?.config ?? record;
+  if (!config || overmindRole(config) !== "peer") return;
+  const parentId = getParentAgentIdFromLabels(target?.labels ?? record?.labels);
+  if (!parentId || !params.agentMessages)
+    throw new Error(
+      "Overmind cannot notify this Peer's Lead: parent or delivery service is unavailable",
+    );
+  if ((await params.agentStorage.get(parentId))?.archivedAt)
+    throw new Error("Overmind cannot notify this Peer's Lead: reopen the archived Lead first");
+  await ensureAgentLoaded(parentId, params);
+  const parent = params.agentManager.getAgent(parentId);
+  if (
+    !parent ||
+    overmindRole(parent.config) !== "lead" ||
+    parent.workspaceId !== (target?.workspaceId ?? record?.workspaceId)
+  )
+    throw new Error("Overmind cannot notify this Peer's Lead: parent/workspace binding is invalid");
+  const agentMessages = params.agentMessages;
+  return (disposition: PromptDispatchDisposition) => {
+    const text =
+      typeof params.prompt === "string"
+        ? params.prompt
+        : params.prompt
+            .filter((block) => block.type === "text")
+            .map((block) => block.text)
+            .join("\n");
+    agentMessages.enqueue({
+      recipientId: parentId,
+      source: { kind: "agent-message", agentId: params.agentId },
+      prompt: `Runtime notice: the Human owner sent a direct message to your Peer ${params.agentId}. Keep this intervention in your task context; the Peer retains you as its Lead.\nHuman message:\n${text}`,
+      queueIfBusy: true,
+      unarchive: false,
+    });
+    if (disposition !== "out_of_band")
+      setupFinishNotification({
+        agentMessages,
+        agentManager: params.agentManager,
+        agentStorage: params.agentStorage,
+        childAgentId: params.agentId,
+        callerAgentId: parentId,
+        logger: params.logger,
+        waitForTurnStart: disposition === "turn_started",
+        requireParentOwnership: true,
+        queueIfBusy: true,
+      });
+  };
 }
 
 /** Dispatch daemon-prepared context without reclassifying it as human input. */
@@ -364,17 +434,52 @@ export async function sendPreparedPromptToAgent(
     throw error;
   }
 
+  await prepareOvermindPeerTask(params);
+
   if (params.sessionMode) {
     await params.agentManager.setAgentMode(params.agentId, params.sessionMode);
   }
 
+  if (params.queueIfBusy) {
+    const current = params.agentManager.getAgent(params.agentId);
+    const busy =
+      current?.lifecycle === "initializing" ||
+      current?.lifecycle === "running" ||
+      current?.activeTurnId !== null;
+    if (busy) {
+      if (!params.agentManager.waitForAgentEvent)
+        throw new Error("Cannot queue agent message: idle transition is unavailable.");
+      const settled = await params.agentManager.waitForAgentEvent(params.agentId);
+      if (settled.status !== "idle") {
+        throw new Error(`Cannot queue agent message: recipient ended in ${settled.status}.`);
+      }
+    }
+  }
+
   return await startAgentRun(params.agentManager, params.agentId, params.prompt, params.logger, {
-    replaceRunning: true,
+    replaceRunning: !params.queueIfBusy,
     onDispatch: params.onDispatch,
-    activeTurnBehavior: params.activeTurnBehavior,
+    activeTurnBehavior: params.queueIfBusy ? "interrupt" : params.activeTurnBehavior,
     clearPendingPermissions: params.clearPendingPermissions,
     runOptions: params.runOptions,
   });
+}
+
+async function prepareOvermindPeerTask(
+  params: Pick<SendPromptToAgentParams, "agentManager" | "agentId" | "prompt">,
+): Promise<void> {
+  const target = params.agentManager.getAgent(params.agentId);
+  if (!target) return;
+  if (
+    await assertOvermindPeerTask(
+      target.config,
+      target.workspaceId,
+      target.labels,
+      params.prompt,
+      (id) => params.agentManager.getAgent(id),
+    )
+  )
+    await params.agentManager.setLabels(target.id, { "overmind.task.kind": "test-generation" });
 }
 
 export async function startCreatedAgentInitialPrompt(
@@ -425,6 +530,7 @@ export interface SetupFinishNotificationParams {
   dispatchResult?: Promise<PromptDispatchDisposition | false>;
   /** A replacement must observe its new start, not the displaced running snapshot. */
   waitForTurnStart?: boolean;
+  queueIfBusy?: boolean;
   logger: Logger;
 }
 
@@ -700,6 +806,7 @@ export function setupFinishNotification(params: SetupFinishNotificationParams): 
         event: finishNotificationEvents[reason],
       },
       activeTurnBehavior: "steer",
+      queueIfBusy: params.queueIfBusy,
       unarchive: false,
     });
   }

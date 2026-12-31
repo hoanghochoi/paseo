@@ -17,6 +17,43 @@ function terminalEvents(events: AgentStreamEvent[]) {
 }
 
 describe("OpenCode v2 session lifecycle", () => {
+  test("role guardrails deny native subagents and orchestration skills on create and resume", async () => {
+    const harness = new V2Harness();
+    const client = new OpenCodeV2AgentClient({
+      logger: createTestLogger(),
+      runtime: harness.runtime,
+    });
+    const launch = {
+      env: { OVERMIND_ROLE: "peer" },
+      skillPolicy: { allowed: ["code_writer"], denied: ["room-*"] },
+    };
+    const session = await client.createSession(
+      { provider: "opencode", cwd: "/tmp/project", providerOptions: { permission: "allow" } },
+      launch,
+    );
+    try {
+      expect(harness.creates[0]?.permissions).toEqual(
+        expect.arrayContaining([
+          { action: "subagent", resource: "*", effect: "deny" },
+          { action: "skill", resource: "room-*", effect: "deny" },
+          { action: "websearch", resource: "*", effect: "deny" },
+          { action: "webfetch", resource: "*", effect: "deny" },
+        ]),
+      );
+      await session.close();
+      const resumed = await client.resumeSession(
+        { provider: "opencode", sessionId: "session", metadata: { cwd: "/tmp/project" } },
+        undefined,
+        launch,
+      );
+      await resumed.close();
+      expect(harness.permissionUpdates[0]?.permissions).toEqual(
+        expect.arrayContaining([{ action: "subagent", resource: "*", effect: "deny" }]),
+      );
+    } finally {
+      await session.close();
+    }
+  });
   test("completes from execution events without a long-lived HTTP wait", async () => {
     const harness = new V2Harness();
     harness.prompt = async (input) => {

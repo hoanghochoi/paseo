@@ -55,6 +55,7 @@ interface FakeAgentSessionOptions {
   providerName: string;
   config: AgentSessionConfig;
   supportsMcpServers?: boolean;
+  supportsNativePaseoTools?: boolean;
   sessionId?: string;
   memoryMarker?: string | null;
   closeSession?: () => Promise<void>;
@@ -65,10 +66,13 @@ interface FakeAgentSessionOptions {
 
 export interface TestAgentClientOptions {
   beforeCreateSession?: (config: AgentSessionConfig) => Promise<void>;
+  onCreateLaunchContext?: (context: AgentLaunchContext | undefined) => void;
+  onResumeLaunchContext?: (context: AgentLaunchContext | undefined) => void;
   closeSession?: () => Promise<void>;
   onStartTurn?: (prompt: AgentPromptInput, config: AgentSessionConfig) => void;
   beforeTurnComplete?: (prompt: AgentPromptInput) => Promise<void>;
   supportsMcpServers?: boolean;
+  supportsNativePaseoTools?: boolean;
   historyEvents?: readonly AgentStreamEvent[];
 }
 
@@ -349,6 +353,7 @@ class FakeAgentSession implements AgentSession {
     this.capabilities = {
       ...TEST_CAPABILITIES,
       supportsMcpServers: options.supportsMcpServers === true,
+      supportsNativePaseoTools: options.supportsNativePaseoTools === true,
     };
     this.providerName = options.providerName;
     this.config = options.config;
@@ -1219,18 +1224,21 @@ class FakeAgentClient implements AgentClient {
     this.capabilities = {
       ...TEST_CAPABILITIES,
       supportsMcpServers: options.supportsMcpServers === true,
+      supportsNativePaseoTools: options.supportsNativePaseoTools === true,
     };
   }
 
   async createSession(
     config: AgentSessionConfig,
-    _launchContext?: AgentLaunchContext,
+    launchContext?: AgentLaunchContext,
   ): Promise<AgentSession> {
+    this.options.onCreateLaunchContext?.(launchContext);
     await this.options.beforeCreateSession?.(config);
     return new FakeAgentSession({
       providerName: this.provider,
       config: { ...config },
       supportsMcpServers: this.options.supportsMcpServers,
+      supportsNativePaseoTools: this.options.supportsNativePaseoTools,
       closeSession: this.options.closeSession,
       onStartTurn: this.options.onStartTurn,
       beforeTurnComplete: this.options.beforeTurnComplete,
@@ -1241,8 +1249,9 @@ class FakeAgentClient implements AgentClient {
   async resumeSession(
     handle: AgentPersistenceHandle,
     overrides?: Partial<AgentSessionConfig>,
-    _launchContext?: AgentLaunchContext,
+    launchContext?: AgentLaunchContext,
   ): Promise<AgentSession> {
+    this.options.onResumeLaunchContext?.(launchContext);
     const cfg: AgentSessionConfig = {
       provider: this.provider,
       cwd: overrides?.cwd ?? process.cwd(),
@@ -1256,6 +1265,7 @@ class FakeAgentClient implements AgentClient {
       providerName: this.provider,
       config: cfg,
       supportsMcpServers: this.options.supportsMcpServers,
+      supportsNativePaseoTools: this.options.supportsNativePaseoTools,
       sessionId: handle.sessionId,
       memoryMarker: typeof marker === "string" ? marker : null,
       closeSession: this.options.closeSession,

@@ -1459,6 +1459,7 @@ export class OpenCodeAgentClient implements AgentClient {
     const permission = buildOpenCodePermissionRules(
       openCodeConfig.providerOptions,
       openCodeConfig.toolPolicy,
+      launchContext,
     );
 
     try {
@@ -1539,7 +1540,12 @@ export class OpenCodeAgentClient implements AgentClient {
     const { client } = connection;
 
     try {
-      await this.applySessionPermissionRules(client, openCodeConfig, handle.sessionId);
+      await this.applySessionPermissionRules(
+        client,
+        openCodeConfig,
+        handle.sessionId,
+        launchContext,
+      );
       await this.populateModelContextWindowCache(client, openCodeConfig.cwd);
       const unbindBridge = this.bindBridgeSession(handle.sessionId, launchContext);
 
@@ -1569,8 +1575,13 @@ export class OpenCodeAgentClient implements AgentClient {
     client: OpencodeClient,
     config: OpenCodeAgentConfig,
     sessionId: string,
+    launchContext?: AgentLaunchContext,
   ): Promise<void> {
-    const permission = buildOpenCodePermissionRules(config.providerOptions, config.toolPolicy);
+    const permission = buildOpenCodePermissionRules(
+      config.providerOptions,
+      config.toolPolicy,
+      launchContext,
+    );
     if (!permission) return;
     const response = readOpenCodeRecord(
       await client.session.update({ sessionID: sessionId, directory: config.cwd, permission }),

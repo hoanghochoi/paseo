@@ -4004,6 +4004,7 @@ export class Session {
 
     try {
       await sendPromptToAgent({
+        agentMessages: this.agentMessages,
         agentManager: this.agentManager,
         agentStorage: this.agentStorage,
         agentId,
@@ -8255,7 +8256,10 @@ export class Session {
                 ? (this.agentManager.getAgent(msg.sourceAgentId)?.config.title ?? undefined)
                 : undefined,
             },
-            activeTurnBehavior: msg.activeTurnBehavior ?? "steer",
+            activeTurnBehavior:
+              msg.activeTurnBehavior ??
+              (msg.queueIfBusy || !msg.sourceAgentId ? "interrupt" : "steer"),
+            queueIfBusy: msg.queueIfBusy,
             sessionMode: msg.sessionMode,
             clearPendingPermissions: true,
           });
@@ -8265,12 +8269,14 @@ export class Session {
           return;
         }
         const result = await sendPromptToAgent({
+          agentMessages: this.agentMessages,
           agentManager: this.agentManager,
           agentStorage: this.agentStorage,
           agentId,
           prompt,
           messageId: msg.messageId,
           activeTurnBehavior: msg.activeTurnBehavior ?? "interrupt",
+          queueIfBusy: msg.queueIfBusy,
           sessionMode: msg.sessionMode,
           clearPendingPermissions: true,
           logger: this.sessionLogger,
@@ -8293,7 +8299,9 @@ export class Session {
               sourceAgentServerId: msg.sourceAgentServerId,
               sessionMode: msg.sessionMode,
               activeTurnBehavior:
-                msg.activeTurnBehavior ?? (msg.sourceAgentId ? "steer" : "interrupt"),
+                msg.activeTurnBehavior ??
+                (msg.queueIfBusy || !msg.sourceAgentId ? "interrupt" : "steer"),
+              queueIfBusy: msg.queueIfBusy,
             },
             prepare: async () => {
               if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);

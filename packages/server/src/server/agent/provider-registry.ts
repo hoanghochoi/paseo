@@ -142,6 +142,7 @@ interface ResolvedProvider {
   derivedFromProviderId: string | null;
   providerOptions?: ProviderOptions;
   createBaseClient: (logger: Logger) => AgentClient;
+  resumeBaseClient?: (logger: Logger, provider: string) => AgentClient;
   contract: ProviderContract;
 }
 
@@ -333,6 +334,7 @@ function mapPersistenceHandle(
   return {
     ...handle,
     provider,
+    metadata: { ...handle.metadata, provider: handle.metadata?.provider ?? handle.provider },
   };
 }
 
@@ -487,7 +489,9 @@ function wrapClientProvider(
   additionalModels: ProviderProfileModel[],
   profileModelsAreAdditive: boolean,
   providerOptions: ProviderOptions | undefined,
+  resumeBaseClient?: (provider: string) => AgentClient,
 ): AgentClient {
+  const resumedClients = new Map<string, AgentClient>();
   const listImportableSessions = inner.listImportableSessions?.bind(inner);
   const importSession = inner.importSession?.bind(inner);
   const listFeatures = inner.listFeatures?.bind(inner);
@@ -500,7 +504,9 @@ function wrapClientProvider(
     get capabilities() {
       return inner.capabilities;
     },
-    shutdown: inner.shutdown?.bind(inner),
+    shutdown: async () => {
+      await Promise.all([inner, ...resumedClients.values()].map((client) => client.shutdown?.()));
+    },
     createSession: async (config, launchContext, options) =>
       wrapSessionProvider(
         provider,
@@ -514,25 +520,49 @@ function wrapClientProvider(
           { ...options, configuredModelIds },
         ),
       ),
-    resumeSession: async (handle, overrides, launchContext, options) =>
-      wrapSessionProvider(
+    resumeSession: async (handle, overrides, launchContext, options) => {
+      const native =
+        typeof handle.metadata?.provider === "string" ? handle.metadata.provider : inner.provider;
+      let client = inner;
+      if (native !== inner.provider && native !== provider && resumeBaseClient) {
+        if (options?.purpose !== "history")
+          throw new Error(
+            `Provider profile '${provider}' changed from '${native}' to '${inner.provider}'; reading history is supported, but interactive resume requires the original provider profile`,
+          );
+        client = resumedClients.get(native) ?? resumeBaseClient(native);
+        resumedClients.set(native, client);
+      }
+      return wrapSessionProvider(
         provider,
-        await inner.resumeSession(
+        await client.resumeSession(
           {
             ...handle,
-            provider: inner.provider,
+            provider: client.provider,
           },
           {
             ...overrides,
-            provider: inner.provider,
-            providerOptions: mergeProviderOptions(providerOptions, overrides?.providerOptions),
+            provider: client.provider,
+            providerOptions: mergeProviderOptions(
+              client === inner ? providerOptions : undefined,
+              overrides?.providerOptions,
+            ),
           },
           launchContext,
           { ...options, configuredModelIds },
         ),
-      ),
+      );
+    },
     fetchCatalog: async (options, context) => {
-      const catalog = await inner.fetchCatalog({ ...options, providerOptions }, context);
+      // Preserve role-specific catalog policy injected by the caller while
+      // retaining profile/provider defaults.  The old spread silently dropped
+      // options.providerOptions, disconnecting catalog guardrails from runtime.
+      const catalog = await inner.fetchCatalog(
+        {
+          ...options,
+          providerOptions: mergeProviderOptions(providerOptions, options.providerOptions),
+        },
+        context,
+      );
       return {
         ...catalog,
         models: mergeModels(provider, profileModels, additionalModels, catalog.models, {
@@ -726,6 +756,7 @@ function createResolvedProviderClient(
     additionalModels,
     resolved.profileModelsAreAdditive,
     resolved.providerOptions,
+    resolved.resumeBaseClient ? (native) => resolved.resumeBaseClient!(logger, native) : undefined,
   );
 }
 
@@ -900,6 +931,12 @@ function addDerivedProviders(
           },
         }),
       contract: baseProvider.contract,
+      resumeBaseClient: (logger, native) => {
+        const original = resolvedProviders.get(native);
+        if (!original)
+          throw new Error(`Original provider '${native}' is unavailable for '${providerId}'`);
+        return original.createBaseClient(logger);
+      },
     });
   }
 }

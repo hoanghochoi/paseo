@@ -25,6 +25,7 @@ export class V2Harness {
   };
   readonly history: SessionMessageInfo[] = [];
   readonly creates: SessionCreateInput[] = [];
+  readonly permissionUpdates: Array<Parameters<V2Api["session"]["update"]>[0]> = [];
   readonly prompts: string[] = [];
   readonly environments: Array<{ sessionID: string; variables: Record<string, string> }> = [];
   readonly mcpAdds: string[] = [];
@@ -131,6 +132,9 @@ export class V2Harness {
     },
     permission: { list: async () => [], reply: unexpected },
     session: {
+      update: async (input) => {
+        this.permissionUpdates.push(input);
+      },
       form: { list: async () => [], reply: unexpected, cancel: unexpected },
       create: async (input = {}) => {
         this.creates.push(input);

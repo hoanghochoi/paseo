@@ -708,6 +708,16 @@ export class VoiceAssistantWebSocketServer {
     this.agentManager = agentManager;
     this.agentStorage = agentStorage;
     this.agentMessages = createAgentMessageDelivery({
+      isRecipientIdle: (agentId) => {
+        const agent = agentManager.getAgent(agentId);
+        return (
+          agent !== null &&
+          agent.lifecycle !== "initializing" &&
+          agent.lifecycle !== "running" &&
+          agent.activeTurnId === null &&
+          !agent.pendingReplacement
+        );
+      },
       dispatch: async (batch) => {
         const { disposition } = await sendPreparedPromptToAgent({
           agentManager,
@@ -718,6 +728,7 @@ export class VoiceAssistantWebSocketServer {
           sessionMode: batch.sessionMode,
           clearPendingPermissions: batch.clearPendingPermissions,
           unarchive: batch.unarchive,
+          queueIfBusy: batch.queueIfBusy,
           runOptions: { clientMessageId: batch.messageIds[0] },
           onDispatch: batch.onDispatch,
           logger: this.logger,

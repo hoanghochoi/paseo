@@ -618,6 +618,13 @@ export interface AgentSessionConfig {
 export interface AgentLaunchContext {
   agentId?: string;
   env?: Record<string, string>;
+  /** Provider-native launch arguments injected by lifecycle guardrails. */
+  launchArgs?: string[];
+  /** Declarative role skill policy applied to every runtime tool catalog. */
+  skillPolicy?: {
+    allowed: string[];
+    denied: string[];
+  };
   /**
    * Runtime-only internal Paseo tools. This must never be persisted into
    * AgentSessionConfig; providers may adapt it to their native tool surface.
@@ -716,7 +723,10 @@ export interface AgentSession {
   } | null;
 }
 
-export type FetchCatalogOptions = { providerOptions?: ProviderOptions } & (
+export type FetchCatalogOptions = {
+  providerOptions?: ProviderOptions;
+  env?: Record<string, string>;
+} & (
   | {
       scope: "global";
       force: boolean;

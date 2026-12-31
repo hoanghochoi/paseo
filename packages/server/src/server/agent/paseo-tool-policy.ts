@@ -1,5 +1,25 @@
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
 
+export interface AgentSkillPolicy {
+  allowed: string[];
+  denied: string[];
+}
+
+export function isAgentSkillAllowed(policy: AgentSkillPolicy | undefined, name: string): boolean {
+  if (!policy) return true;
+  const matches = (pattern: string) => {
+    const normalizedPattern = pattern.trim().toLowerCase();
+    const normalizedName = name.trim().toLowerCase();
+    if (!normalizedPattern) return false;
+    const star = normalizedPattern.indexOf("*");
+    return star < 0
+      ? normalizedPattern === normalizedName
+      : normalizedName.startsWith(normalizedPattern.slice(0, star)) &&
+          normalizedName.endsWith(normalizedPattern.slice(star + 1));
+  };
+  return !policy.denied.some(matches) && policy.allowed.some(matches);
+}
+
 interface ProviderPaseoToolSettings {
   paseoTools?: ProviderPaseoToolsPolicy;
 }

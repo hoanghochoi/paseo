@@ -3462,6 +3462,42 @@ test("keeps the global Paseo-tools gate outside provider policy and MCP injectio
   rmSync(workdir, { recursive: true, force: true });
 });
 
+test("toolPolicy can preapprove tools on the daemon-injected paseo MCP server", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const toolPolicy = {
+    preapproved: [{ kind: "mcp" as const, server: "paseo", tool: "list_agents" }],
+  };
+  const createManager = (paseoToolsEnabled: boolean) =>
+    new AgentManager({
+      clients: { codex: new McpCapableTestAgentClient() },
+      providerDefinitions: {
+        codex: { enabled: true, applyToolPolicy: (config: AgentSessionConfig) => config },
+      },
+      registry: storage,
+      logger,
+      mcpBaseUrl: "http://127.0.0.1:6767/mcp/agents",
+      paseoToolsEnabled,
+    });
+
+  await expect(
+    createManager(true).createAgent(
+      { provider: "codex", cwd: workdir, toolPolicy },
+      "00000000-0000-4000-8000-000000000111",
+      { workspaceId: undefined },
+    ),
+  ).resolves.toBeDefined();
+  await expect(
+    createManager(false).createAgent(
+      { provider: "codex", cwd: workdir, toolPolicy },
+      "00000000-0000-4000-8000-000000000112",
+      { workspaceId: undefined },
+    ),
+  ).rejects.toThrow("requires MCP server 'paseo'");
+
+  rmSync(workdir, { recursive: true, force: true });
+});
+
 test("resumeAgentFromPersistence replaces stored internal paseo MCP with current runtime URL", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));
   const storagePath = join(workdir, "agents");

@@ -79,6 +79,39 @@ test("a queued child report and completion reach the recipient in one steer afte
   ]);
 });
 
+test("queueIfBusy keeps an agent message held until the recipient becomes idle", async () => {
+  const clock = createClock();
+  let busy = true;
+  const sent: string[] = [];
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    isRecipientIdle: () => !busy,
+    dispatch: async (request) => {
+      sent.push(request.messageIds[0]!);
+      expect(request.queueIfBusy).toBe(true);
+      expect(request.activeTurnBehavior).toBe("interrupt");
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const receipt = delivery.enqueue({
+    recipientId: "supervisor",
+    messageId: "anomaly",
+    prompt: "review this",
+    source: { kind: "agent-message", agentId: "lead" },
+    queueIfBusy: true,
+  });
+  clock.advance(2000);
+  expect(sent).toEqual([]);
+  busy = false;
+  clock.advance(250);
+  await expect(receipt.dispatched).resolves.toBe("turn_started");
+  expect(sent).toEqual(["anomaly"]);
+  await delivery.close();
+});
+
 test("recipient timers are independent, later messages form another batch, and close flushes pending work", async () => {
   const clock = createClock();
   const sent: string[] = [];

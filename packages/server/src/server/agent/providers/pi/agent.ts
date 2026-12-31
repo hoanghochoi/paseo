@@ -106,6 +106,19 @@ const DEFAULT_PI_EXTENSION_RESULT_TIMEOUT_MS = 30_000;
 const DEFAULT_PI_RPC_TIMEOUT_MS = 60_000;
 const QUESTION_RESPONSE_HEADER = "Response";
 
+async function startPiRuntimeSession(
+  runtime: PiRuntime,
+  input: PiStartSessionInput,
+  cleanup: () => void,
+): Promise<PiRuntimeSession> {
+  try {
+    return await runtime.startSession(input);
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
 export const PiProviderOptionsSchema = z
   .object({
     sessionDir: z.string().min(1).optional(),
@@ -495,6 +508,7 @@ function buildResumeStartInput(input: {
   return {
     cwd: input.resumeConfig.cwd,
     env: input.launchContext?.env,
+    extraArgs: input.launchContext?.launchArgs,
     session: input.sessionFile,
     thinkingOptionId: normalizePiThinkingOption(input.resumeConfig.thinkingOptionId) ?? undefined,
     mcpConfigPath: input.mcpConfigFile?.path,
@@ -2518,22 +2532,23 @@ export class PiRpcAgentClient implements AgentClient {
       systemPrompt: composeSystemPromptParts(config.systemPrompt, config.daemonAppendSystemPrompt),
       mcpServers: mcp?.kind === "builtin" ? mcp.servers : undefined,
     });
-    let runtimeSession: PiRuntimeSession;
-    try {
-      runtimeSession = await runtime.startSession({
+    const runtimeSession = await startPiRuntimeSession(
+      runtime,
+      {
         cwd: config.cwd,
         model: config.model,
         thinkingOptionId: normalizePiThinkingOption(config.thinkingOptionId) ?? undefined,
         noSession: config.internal === true,
         env: launchContext?.env,
+        extraArgs: launchContext?.launchArgs,
         mcpConfigPath: mcpConfigFile?.path,
         extensionPaths: paseoExtension ? [paseoExtension.path] : undefined,
-      });
-    } catch (error) {
-      mcpConfigFile?.cleanup();
-      paseoExtension?.cleanup();
-      throw error;
-    }
+      },
+      () => {
+        mcpConfigFile?.cleanup();
+        paseoExtension?.cleanup();
+      },
+    );
     try {
       return new PiRpcAgentSession({
         runtimeSession,

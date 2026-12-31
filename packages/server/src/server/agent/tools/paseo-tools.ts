@@ -1,4 +1,11 @@
 import type { AgentMessageDelivery } from "../agent-messages/index.js";
+import { assertOvermindPeerTask, assertOvermindTool, overmindRole } from "../overmind-policy.js";
+import { supervisorTaskInput } from "../overmind-review.js";
+import {
+  OVERMIND_CONTRACT_LABEL,
+  createOvermindContractLock,
+  readOvermindContractLock,
+} from "../overmind-contract.js";
 import {
   createHostResolver,
   waitForPermissionChange,
@@ -114,7 +121,11 @@ import {
   type PaseoToolResult,
 } from "./types.js";
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
-import { isPaseoToolEnabled } from "../paseo-tool-policy.js";
+import {
+  isAgentSkillAllowed,
+  isPaseoToolEnabled,
+  type AgentSkillPolicy,
+} from "../paseo-tool-policy.js";
 
 export interface PaseoToolHostDependencies {
   agentMessages?: () => AgentMessageDelivery;
@@ -157,6 +168,7 @@ export interface PaseoToolHostDependencies {
   browserToolsEnabled?: boolean;
   browserToolsBroker?: BrowserToolsBroker | null;
   paseoToolPolicy?: ProviderPaseoToolsPolicy;
+  skillPolicy?: AgentSkillPolicy;
   paseoHome?: string;
   worktreesRoot?: string;
   /**
@@ -729,7 +741,10 @@ function createToolCatalog(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Tool handlers are schema-validated at registration boundaries.
     handler: (input: any, context: PaseoToolExecutionContext) => Promise<PaseoToolResult>,
   ) => {
-    if (!isPaseoToolEnabled(options.paseoToolPolicy, name)) {
+    if (
+      !isPaseoToolEnabled(options.paseoToolPolicy, name) ||
+      !isAgentSkillAllowed(options.skillPolicy, name)
+    ) {
       return;
     }
     const operation = hostTools.get(name as Parameters<typeof hostTools.get>[0]);
@@ -803,6 +818,37 @@ function createToolCatalog(
         }
       };
     }
+    const execute = handler;
+    handler = async (input, context) => {
+      const caller = callerAgentId ? agentManager.getAgent(callerAgentId) : undefined;
+      if (caller) {
+        const { serverId, ...args } = input;
+        assertOvermindTool(
+          caller,
+          name,
+          {
+            ...args,
+            ...(serverId && serverId !== options.serverId ? { serverId } : {}),
+          },
+          (id) => agentManager.getAgent(id),
+        );
+        if (name === "send_agent_prompt" && typeof args.agentId === "string") {
+          const target = agentManager.getAgent(args.agentId);
+          if (
+            target &&
+            (await assertOvermindPeerTask(
+              target.config,
+              target.workspaceId,
+              target.labels,
+              typeof args.prompt === "string" ? args.prompt : undefined,
+              (id) => agentManager.getAgent(id),
+            ))
+          )
+            await agentManager.setLabels(target.id, { "overmind.task.kind": "test-generation" });
+        }
+      }
+      return execute(input, context);
+    };
     tools.set(name, {
       name,
       title: config.title,
@@ -1589,6 +1635,73 @@ function createToolCatalog(
   );
 
   registerTool(
+    "overmind_task_review",
+    {
+      title: "Review agreed Overmind task",
+      description:
+        "Supervisor only. Use context to read existing human discussion and the Lead's agreement. Record agreement with scope, acceptanceCriteria and exact humanQuotes; no repeat human approval is needed. Review the completed turn with agreementId, evidence and one check per criterion. Accept/reopen only within_agreement. A required scope change uses needs_human and requestedChange; wait for human input before reconciling the agreement. Never lower criteria to make work pass.",
+      inputSchema: supervisorTaskInput,
+    },
+    async (input: unknown) => {
+      if (!callerAgentId) throw new PaseoToolInputError("A Supervisor session is required");
+      const result = await agentManager.reviewOvermindTask(callerAgentId, input);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        structuredContent: result,
+      };
+    },
+  );
+
+  registerTool(
+    "contract_lock",
+    {
+      title: "Manage Overmind contract lock",
+      description:
+        "Lead only. Lock the current schema and API artifact files before delegating Peer test tasks. Content changes invalidate the lock. Unlock before revising a contract; read returns the stored fingerprints.",
+      inputSchema: z.discriminatedUnion("action", [
+        z
+          .object({
+            action: z.literal("lock"),
+            schemaPath: z.string().trim().min(1),
+            apiContractPath: z.string().trim().min(1),
+          })
+          .strict(),
+        z.object({ action: z.literal("unlock") }).strict(),
+        z.object({ action: z.literal("read") }).strict(),
+      ]),
+    },
+    async (input: unknown) => {
+      const caller = callerAgentId ? agentManager.getAgent(callerAgentId) : undefined;
+      if (!caller || overmindRole(caller.config) !== "lead")
+        throw new PaseoToolInputError(
+          "OVERMIND_ROLE_DENIED: contract_lock requires a Lead session",
+        );
+      const request = input as {
+        action: "lock" | "unlock" | "read";
+        schemaPath?: string;
+        apiContractPath?: string;
+      };
+      if (request.action === "lock") {
+        const lock = await createOvermindContractLock(
+          caller,
+          request.schemaPath!,
+          request.apiContractPath!,
+        );
+        await agentManager.setLabels(caller.id, {
+          [OVERMIND_CONTRACT_LABEL]: JSON.stringify(lock),
+        });
+      } else if (request.action === "unlock") {
+        await agentManager.setLabels(caller.id, { [OVERMIND_CONTRACT_LABEL]: "" });
+      }
+      const lock = readOvermindContractLock(agentManager.getAgent(caller.id)!);
+      return {
+        content: [{ type: "text", text: JSON.stringify({ lock }) }],
+        structuredContent: { lock },
+      };
+    },
+  );
+
+  registerTool(
     "create_agent",
     {
       title: "Create agent",
@@ -2044,6 +2157,7 @@ function createToolCatalog(
       }
 
       const { disposition } = await sendPromptToAgent({
+        agentMessages: options.agentMessages?.(),
         agentManager,
         agentStorage,
         agentId,

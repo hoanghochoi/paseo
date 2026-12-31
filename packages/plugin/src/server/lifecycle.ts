@@ -27,6 +27,8 @@ export interface PluginHookAgent {
   provider: string;
   cwd: string;
   title: string | null;
+  /** Prompt identity captured with the event, before asynchronous plugin delivery. */
+  lastUserMessageAt?: string | null;
 }
 
 export interface PluginSessionOpenRequest {
@@ -37,6 +39,16 @@ export interface PluginSessionOpenRequest {
   reason: "create" | "resume" | "refresh" | "import";
   purpose: "interactive" | "history";
   env: Record<string, string>;
+  /** Provider arguments and tool policy produced by launch guardrail hooks. */
+  launchArgs?: string[];
+  /** Host enforces provider-bound S-L-P parent/workspace and message authority. */
+  overmindOrchestration?: boolean;
+  skillPolicy?: {
+    allowed: string[];
+    denied: string[];
+  };
+  /** Persisted feature values are read-only context for launch hooks. */
+  featureValues?: Record<string, unknown>;
 }
 
 export type PluginTurnOutcome =
@@ -72,6 +84,13 @@ export interface PluginLifecycleEvents {
 export interface PluginBeforeRequests {
   "agent.create": { config: AgentSessionConfig; env?: Record<string, string> };
   "agent.session_open": PluginSessionOpenRequest;
+  "provider.catalog": {
+    provider: string;
+    cwd?: string;
+    role?: "supervisor" | "lead" | "peer";
+    providerOptions: Record<string, unknown>;
+    env?: Record<string, string>;
+  };
   "workspace.create": Omit<WorkspaceCreateRequest, "type" | "requestId">;
 }
 

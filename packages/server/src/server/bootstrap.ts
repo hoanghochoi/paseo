@@ -952,6 +952,7 @@ export async function createPaseoDaemon(
       managedProcesses,
       isDev: config.isDev === true,
       extraClients: config.agentClients,
+      pluginLifecycle: pluginRuntime,
     },
   });
   const providerSnapshotManager = agentProviderRuntime.snapshotManager;
@@ -1477,6 +1478,9 @@ export async function createPaseoDaemon(
     paseoToolPolicy:
       runtime.paseoToolPolicy ??
       (runtime.callerAgentId ? agentManager.getPaseoToolPolicy(runtime.callerAgentId) : undefined),
+    skillPolicy:
+      runtime.skillPolicy ??
+      (runtime.callerAgentId ? agentManager.getAgentSkillPolicy(runtime.callerAgentId) : undefined),
     paseoHome: config.paseoHome,
     worktreesRoot: config.worktreesRoot,
     callerAgentId: runtime.callerAgentId,

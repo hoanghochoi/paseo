@@ -1,4 +1,5 @@
 import type { AgentPromptSource, AgentMessageDelivery } from "../agent-messages/index.js";
+import { assertOvermindPeerTask, overmindRole } from "../overmind-policy.js";
 import type { Logger } from "pino";
 
 import type { TerminalManager } from "../../../terminal/terminal-manager.js";
@@ -161,6 +162,18 @@ export async function createAgentCommand(
       ? await resolveSessionCreateAgent(dependencies, input)
       : await resolveMcpCreateAgent(dependencies, input);
 
+  const testPeer = await assertOvermindPeerTask(
+    resolved.config,
+    resolved.createOptions.workspaceId,
+    resolved.createOptions.labels,
+    resolved.prompt,
+    (id) => dependencies.agentManager.getAgent(id),
+  );
+  if (testPeer)
+    resolved.createOptions.labels = {
+      ...resolved.createOptions.labels,
+      "overmind.task.kind": "test-generation",
+    };
   const snapshot = await dependencies.agentManager.createAgent(
     resolved.config,
     input.kind === "session" ? input.agentId : undefined,
@@ -313,6 +326,7 @@ async function resolveMcpCreateAgent(
   });
 
   const trimmedPrompt = input.initialPrompt?.trim() ?? "";
+  inheritOvermindHome(parentAgent, resolvedCreateConfig);
   return {
     config: buildMcpSessionConfig({
       input,
@@ -353,6 +367,15 @@ function resolveMcpInitialCwd(
   });
 }
 
+function inheritOvermindHome(
+  parent: ManagedAgent | null,
+  config: { featureValues?: Record<string, unknown> },
+): void {
+  const roleHome = parent?.config.featureValues?.overmindHomeRoot;
+  if (parent?.config.provider.startsWith("overmind-") && typeof roleHome === "string")
+    config.featureValues = { ...config.featureValues, overmindHomeRoot: roleHome };
+}
+
 async function resolveMcpProviderCreateConfig(params: {
   dependencies: CreateAgentCommandDependencies;
   input: CreateAgentFromMcpInput;
@@ -366,7 +389,8 @@ async function resolveMcpProviderCreateConfig(params: {
     provider: params.provider,
     requestedMode: params.input.mode ?? passthroughConfig?.modeId,
     featureValues: params.input.features ?? passthroughConfig?.featureValues,
-    parent: params.parentAgent,
+    // Each Overmind provider owns its mode; cross-provider mode inheritance is invalid.
+    parent: overmindRole({ provider: params.provider }) ? null : params.parentAgent,
     unattended: params.input.unattended ?? false,
   });
 }

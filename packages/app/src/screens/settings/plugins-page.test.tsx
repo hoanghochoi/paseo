@@ -162,6 +162,15 @@ describe("HostPluginsPage", () => {
     vi.unstubAllGlobals();
   });
 
+  it("shows the plugin display name while keeping the installation identity", async () => {
+    const client = createClient();
+    client.listPlugins.mockResolvedValue([{ ...plugin(), name: "paseo-overmind" }]);
+    renderPage(client);
+    expect(await screen.findByText("paseo-overmind")).toBeDefined();
+    expect(screen.getByTestId("plugin-row-example")).toBeDefined();
+    expect(screen.getByRole("switch", { name: "example: Disable" })).toBeDefined();
+  });
+
   it("renders the offline state", () => {
     runtime.connected = false;
     renderPage(null);

@@ -21,6 +21,17 @@ describe("send_agent_message_request active-turn behavior", () => {
     expect(
       SendAgentMessageRequestSchema.parse({
         type: "send_agent_message_request",
+        requestId: "request-queue",
+        agentId: "agent-1",
+        text: "Deliver after the current turn",
+        sourceAgentId: "agent-source",
+        queueIfBusy: true,
+      }).queueIfBusy,
+    ).toBe(true);
+
+    expect(
+      SendAgentMessageRequestSchema.parse({
+        type: "send_agent_message_request",
         requestId: "request-2",
         agentId: "agent-1",
         text: "Keep the old behavior",

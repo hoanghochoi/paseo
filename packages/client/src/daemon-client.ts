@@ -448,6 +448,8 @@ export interface SendMessageOptions {
   messageId?: string;
   /** What happens when the agent is mid-turn. The daemon interrupts the turn when omitted. */
   activeTurnBehavior?: ActiveTurnBehavior;
+  /** For agent-originated messages, hold delivery until the recipient is idle. */
+  queueIfBusy?: boolean;
   images?: Array<{ data: string; mimeType: string }>;
   attachments?: SendAgentMessageRequest["attachments"];
 }
@@ -3789,6 +3791,7 @@ export class DaemonClient {
       sessionMode: options.sessionMode,
       ...(messageId ? { messageId } : {}),
       activeTurnBehavior: options.activeTurnBehavior,
+      queueIfBusy: options.queueIfBusy,
       images: options.images,
       attachments: options.attachments,
     });
@@ -5344,7 +5347,11 @@ export class DaemonClient {
 
   async listProviderModels(
     provider: AgentProvider,
-    options?: { cwd?: string; requestId?: string },
+    options?: {
+      cwd?: string;
+      requestId?: string;
+      role?: "supervisor" | "lead" | "peer";
+    },
   ): Promise<ListProviderModelsPayload> {
     const payload = await this.sendCorrelatedSessionRequest({
       requestId: options?.requestId,
@@ -5352,6 +5359,7 @@ export class DaemonClient {
         type: "list_provider_models_request",
         provider,
         cwd: options?.cwd,
+        role: options?.role,
       },
       responseType: "list_provider_models_response",
       // Provider SDK cold starts (especially model discovery) can exceed 60s.

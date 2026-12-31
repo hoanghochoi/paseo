@@ -1,5 +1,7 @@
 import type { ProviderOptions, ToolPolicy } from "@getpaseo/protocol/agent-types";
 import { z } from "zod";
+import type { AgentLaunchContext } from "../../agent-sdk-types.js";
+import { providerRole, roleDisallowsWebSearch } from "../role-guardrails.js";
 
 const PermissionActionSchema = z.enum(["ask", "allow", "deny"]);
 const PermissionRuleSchema = z.union([
@@ -51,6 +53,7 @@ export interface OpenCodePermissionRule {
 export function buildOpenCodePermissionRules(
   options: OpenCodeProviderOptions | undefined,
   toolPolicy: ToolPolicy | undefined,
+  launch?: AgentLaunchContext,
 ): OpenCodePermissionRule[] | undefined {
   const grants =
     toolPolicy?.preapproved.map((grant) => ({
@@ -59,20 +62,53 @@ export function buildOpenCodePermissionRules(
       action: "allow" as const,
     })) ?? [];
   const permission = options?.permission;
-  if (typeof permission === "string") {
-    return [...grants, { permission: "*", pattern: "*", action: permission }];
-  }
-  if (!permission || typeof permission !== "object" || Array.isArray(permission)) {
-    return grants.length > 0 ? grants : undefined;
-  }
-  const authored = Object.entries(permission).flatMap(([name, rule]) => {
-    if (typeof rule === "string") {
-      return [{ permission: name, pattern: "*", action: rule }];
-    }
-    if (!rule || typeof rule !== "object" || Array.isArray(rule)) return [];
-    return Object.entries(rule).flatMap(([pattern, action]) =>
-      typeof action === "string" ? [{ permission: name, pattern, action }] : [],
+  const authored =
+    typeof permission === "string"
+      ? [{ permission: "*", pattern: "*", action: permission }]
+      : Object.entries(permission ?? {}).flatMap(([name, rule]) => {
+          if (typeof rule === "string") {
+            return [{ permission: name, pattern: "*", action: rule }];
+          }
+          if (!rule || typeof rule !== "object" || Array.isArray(rule)) return [];
+          return Object.entries(rule).flatMap(([pattern, action]) =>
+            typeof action === "string" ? [{ permission: name, pattern, action }] : [],
+          );
+        });
+  const role = providerRole(launch?.env);
+  const roleRules: OpenCodePermissionRule[] = role
+    ? [{ permission: "task", pattern: "*", action: "deny" }]
+    : [];
+  if (role === "supervisor" || role === "peer") {
+    roleRules.push(
+      { permission: "edit", pattern: "*", action: "deny" },
+      { permission: "bash", pattern: "*", action: "deny" },
     );
-  });
-  return [...grants, ...authored];
+  }
+  if (roleDisallowsWebSearch(role)) {
+    roleRules.push(
+      { permission: "websearch", pattern: "*", action: "deny" },
+      { permission: "webfetch", pattern: "*", action: "deny" },
+    );
+  }
+  if (launch?.skillPolicy) {
+    if (launch.skillPolicy.allowed.length > 0) {
+      roleRules.push({ permission: "skill", pattern: "*", action: "deny" });
+      roleRules.push(
+        ...launch.skillPolicy.allowed.map((pattern) => ({
+          permission: "skill",
+          pattern,
+          action: "allow" as const,
+        })),
+      );
+    }
+    roleRules.push(
+      ...launch.skillPolicy.denied.map((pattern) => ({
+        permission: "skill",
+        pattern,
+        action: "deny" as const,
+      })),
+    );
+  }
+  const rules = [...grants, ...authored, ...roleRules];
+  return rules.length > 0 ? rules : undefined;
 }

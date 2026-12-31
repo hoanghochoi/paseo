@@ -1,0 +1,5 @@
+{
+  "id": "paseo-plugin-overmind",
+  "name": "paseo-overmind",
+  "requirements": { "paseo": ">=0.13.2" }
+}

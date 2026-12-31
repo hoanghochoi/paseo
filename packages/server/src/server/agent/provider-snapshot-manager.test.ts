@@ -950,6 +950,73 @@ describe("ProviderSnapshotManager public surface", () => {
     }
   });
 
+  test("role-scoped listModels invokes the catalog policy and bypasses shared cache", async () => {
+    const fetchCatalog = vi.fn(async (options: FetchCatalogOptions) => ({
+      models: [
+        {
+          provider: "codex" as const,
+          id:
+            options.providerOptions?.multi_agent_version === "disabled"
+              ? "lead-model"
+              : "default-model",
+          label: "Role model",
+        },
+      ],
+      modes: [],
+    }));
+    const before = vi.fn(
+      async (
+        _name: "provider.catalog",
+        request: {
+          provider: string;
+          cwd?: string;
+          role?: "supervisor" | "lead" | "peer";
+          providerOptions: Record<string, unknown>;
+        },
+      ) => ({
+        ...request,
+        providerOptions: { ...request.providerOptions, multi_agent_version: "disabled" },
+      }),
+    );
+    const manager = new ProviderSnapshotManager({
+      logger: createTestLogger(),
+      pluginLifecycle: { before },
+      extraClients: {
+        codex: createExtraClient("codex", {
+          isAvailable: async () => true,
+          fetchCatalog,
+        }),
+      },
+    });
+    try {
+      const roleModels = await manager.listModels({
+        cwd: "/tmp/project",
+        provider: "codex",
+        role: "lead",
+        wait: true,
+      });
+      expect(roleModels.map((model) => model.id)).toEqual(["lead-model"]);
+      expect(before).toHaveBeenCalledWith(
+        "provider.catalog",
+        expect.objectContaining({ provider: "codex", role: "lead", cwd: expect.any(String) }),
+      );
+      expect(fetchCatalog).toHaveBeenCalledWith(
+        expect.objectContaining({ providerOptions: { multi_agent_version: "disabled" } }),
+        expect.anything(),
+      );
+
+      const regularModels = await manager.listModels({
+        cwd: "/tmp/project",
+        provider: "codex",
+        wait: true,
+      });
+      expect(regularModels.map((model) => model.id)).toEqual(["default-model"]);
+      expect(fetchCatalog).toHaveBeenCalledTimes(2);
+    } finally {
+      manager.destroy();
+    }
+  });
+
   test("listModes rejects when the provider is disabled", async () => {
     const manager = new ProviderSnapshotManager({
       logger: createTestLogger(),

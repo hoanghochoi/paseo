@@ -119,6 +119,7 @@ interface CodexSessionTestAccess {
   serviceTier: "fast" | null;
   planModeEnabled: boolean;
   collaborationModes: CollaborationModeRecord[];
+  providerOptions: Record<string, unknown>;
   config: AgentSessionConfig;
 }
 
@@ -2748,6 +2749,42 @@ describe("Codex app-server provider", () => {
         ],
       }),
     );
+  });
+
+  test("peer launch policy hides and rejects orchestration skills at the native catalog boundary", async () => {
+    const appServer = createFakeCodexAppServer({
+      "skills/list": () => ({
+        data: [
+          {
+            skills: [
+              { name: "room-management", path: "/skills/room/SKILL.md" },
+              { name: "code_writer", path: "/skills/code/SKILL.md" },
+            ],
+          },
+        ],
+      }),
+    });
+    const provider = createProviderWithFakeAppServer(appServer);
+    const session = await provider.createSession(
+      createConfig({ providerOptions: { features: { multi_agent_v2: true } } }),
+      {
+        env: { OVERMIND_ROLE: "peer" },
+        skillPolicy: { allowed: ["code_writer"], denied: ["room-*"] },
+      },
+    );
+    try {
+      expect(asInternals(session).providerOptions).toMatchObject({
+        web_search: "disabled",
+      });
+      const commands = await session.listCommands?.();
+      expect(commands?.map((command) => command.name)).toContain("code_writer");
+      expect(commands?.map((command) => command.name)).not.toContain("room-management");
+      await expect(session.startTurn("/room-management create a room")).rejects.toThrow(
+        /Skill not available/u,
+      );
+    } finally {
+      await session.close();
+    }
   });
 
   test("lists project skill commands when app-server receives the project cwd in cwds", async () => {

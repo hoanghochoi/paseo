@@ -1232,6 +1232,8 @@ export const SendAgentMessageSchema = z.object({
   text: z.string(),
   messageId: z.string().optional(), // Client-provided ID for deduplication
   activeTurnBehavior: ActiveTurnBehaviorSchema.optional(),
+  /** Keep agent-originated delivery queued until the recipient is idle. */
+  queueIfBusy: z.boolean().optional(),
   images: z.array(ImageAttachmentSchema).optional(),
   attachments: AgentAttachmentsSchema,
 });
@@ -1394,6 +1396,8 @@ export const SendAgentMessageRequestSchema = z.object({
   sessionMode: z.string().optional(),
   messageId: z.string().optional(), // Client-provided ID for deduplication
   activeTurnBehavior: ActiveTurnBehaviorSchema.optional(),
+  /** Keep agent-originated delivery queued until the recipient is idle. */
+  queueIfBusy: z.boolean().optional(),
   images: z.array(ImageAttachmentSchema).optional(),
   attachments: AgentAttachmentsSchema,
 });
@@ -1790,6 +1794,7 @@ export const ListProviderModelsRequestMessageSchema = z.object({
   type: z.literal("list_provider_models_request"),
   provider: AgentProviderSchema,
   cwd: z.string().optional(),
+  role: z.enum(["supervisor", "lead", "peer"]).optional(),
   requestId: z.string(),
 });
 

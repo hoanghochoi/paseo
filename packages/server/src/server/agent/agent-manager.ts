@@ -1,4 +1,18 @@
 import { projectTimelineRows } from "./timeline-projection.js";
+import {
+  supervisorTaskInput,
+  assertSupervisorReviewTarget,
+  createTaskAgreement,
+  humanReviewContext,
+  readTaskAgreement,
+  supervisorReviewLabels,
+  TASK_AGREEMENT_LABEL,
+} from "./overmind-review.js";
+import {
+  assertOvermindCreation,
+  assertOvermindReviewUpdate,
+  overmindRole,
+} from "./overmind-policy.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
 import { describeHookAgent, publishAgentStream } from "../plugins/lifecycle/index.js";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
@@ -765,6 +779,10 @@ export class AgentManager {
   private paseoToolsEnabled = true;
   private paseoToolCatalogFactory: PaseoToolCatalogFactory | null = null;
   private readonly paseoToolPolicies = new Map<string, ProviderPaseoToolsPolicy | undefined>();
+  private readonly agentSkillPolicies = new Map<
+    string,
+    NonNullable<AgentLaunchContext["skillPolicy"]>
+  >();
   private readonly resolvePaseoToolPolicy: (
     provider: AgentProvider,
   ) => ProviderPaseoToolsPolicy | undefined;
@@ -885,6 +903,10 @@ export class AgentManager {
 
   getPaseoToolPolicy(agentId: string): ProviderPaseoToolsPolicy | undefined {
     return this.paseoToolPolicies.get(agentId);
+  }
+
+  getAgentSkillPolicy(agentId: string): AgentLaunchContext["skillPolicy"] {
+    return this.agentSkillPolicies.get(agentId);
   }
 
   /**
@@ -1283,6 +1305,7 @@ export class AgentManager {
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
     const resolvedAgentId = validateAgentId(agentId ?? this.idFactory(), "createAgent");
+    assertOvermindCreation(config, options.workspaceId, options.labels, (id) => this.getAgent(id));
     if (this.pluginLifecycle && !config.internal) {
       const request = await this.pluginLifecycle.before("agent.create", {
         config,
@@ -1291,6 +1314,7 @@ export class AgentManager {
       config = { ...request.config, internal: config.internal };
       options = { ...options, env: request.env };
     }
+    assertOvermindCreation(config, options.workspaceId, options.labels, (id) => this.getAgent(id));
     await this.deleteAgentState(resolvedAgentId);
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       config,
@@ -1308,7 +1332,12 @@ export class AgentManager {
       storedConfig.cwd,
       paseoToolPolicy,
       options?.env,
-      { reason: "create", purpose: "interactive", workspaceId: options.workspaceId ?? null },
+      {
+        reason: "create",
+        purpose: "interactive",
+        workspaceId: options.workspaceId ?? null,
+        featureValues: storedConfig.featureValues,
+      },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
     const createOptions = this.buildCreateSessionOptions(options);
@@ -1430,6 +1459,7 @@ export class AgentManager {
         reason: "resume",
         purpose,
         workspaceId: options?.workspaceId ?? null,
+        featureValues: storedConfig.featureValues,
       },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
@@ -1487,7 +1517,12 @@ export class AgentManager {
       storedConfig.cwd,
       paseoToolPolicy,
       undefined,
-      { reason: "import", purpose: "interactive", workspaceId: input.workspaceId },
+      {
+        reason: "import",
+        purpose: "interactive",
+        workspaceId: input.workspaceId,
+        featureValues: storedConfig.featureValues,
+      },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
     const imported = await client.importSession(
@@ -1576,26 +1611,32 @@ export class AgentManager {
     );
     const hadPreviousPaseoToolPolicy = this.paseoToolPolicies.has(agentId);
     const previousPaseoToolPolicy = this.paseoToolPolicies.get(agentId);
-    const launchContext = await this.buildLaunchContext(
-      agentId,
-      client,
-      storedConfig.cwd,
-      paseoToolPolicy,
-      undefined,
-      { reason: "refresh", purpose: "interactive", workspaceId: existing.workspaceId },
-    );
-    const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
-    if (
-      Object.keys(storedConfig.mcpServers ?? {}).length > 0 &&
-      existing.session.capabilities.supportsMcpServers !== true
-    ) {
-      throw new Error(`Provider '${provider}' does not support MCP servers`);
-    }
-
+    const previousSkillPolicy = this.agentSkillPolicies.get(agentId);
     let session: AgentSession | undefined;
     let closedExisting: ManagedAgentClosed | undefined;
     let handedToRegistration = false;
     try {
+      const launchContext = await this.buildLaunchContext(
+        agentId,
+        client,
+        storedConfig.cwd,
+        paseoToolPolicy,
+        undefined,
+        {
+          reason: "refresh",
+          purpose: "interactive",
+          workspaceId: existing.workspaceId,
+          featureValues: storedConfig.featureValues,
+        },
+      );
+      const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
+      if (
+        Object.keys(storedConfig.mcpServers ?? {}).length > 0 &&
+        existing.session.capabilities.supportsMcpServers !== true
+      ) {
+        throw new Error(`Provider '${provider}' does not support MCP servers`);
+      }
+
       // A persisted thread can have only one writer, even when its turn is idle.
       await this.closeReloadedSession(existing.session, agentId);
       await this.drainSessionEvents(agentId);
@@ -1646,11 +1687,12 @@ export class AgentManager {
       throw error;
     } finally {
       if (!handedToRegistration) {
-        if (hadPreviousPaseoToolPolicy) {
-          this.paseoToolPolicies.set(agentId, previousPaseoToolPolicy);
-        } else {
-          this.paseoToolPolicies.delete(agentId);
-        }
+        this.restoreAgentRuntimePolicies(
+          agentId,
+          hadPreviousPaseoToolPolicy,
+          previousPaseoToolPolicy,
+          previousSkillPolicy,
+        );
         if (session) {
           await this.closeUnregisteredSession(session);
         }
@@ -2362,6 +2404,43 @@ export class AgentManager {
     await this.unarchiveSnapshot(matched.id);
   }
 
+  async reviewOvermindTask(reviewerId: string, raw: unknown): Promise<unknown> {
+    const input = supervisorTaskInput.parse(raw);
+    return this.runLifecycleMutation(input.agentId, async () => {
+      const reviewer = this.requireAgent(reviewerId);
+      const target = this.requireAgent(input.agentId);
+      assertSupervisorReviewTarget(reviewer, target);
+      const timeline = this.getTimeline(reviewerId);
+      if (input.action === "context")
+        return {
+          humanMessages: humanReviewContext(timeline).messages,
+          agreement: readTaskAgreement(target),
+          turnId: target.labels["overmind.turn.id"] ?? null,
+          status: target.labels["overmind.task.status"] ?? null,
+        };
+      if (input.action === "agreement") {
+        const agreement = createTaskAgreement(reviewer, target, input, timeline);
+        await this.writeLabels(target.id, {
+          [TASK_AGREEMENT_LABEL]: JSON.stringify(agreement),
+          ...(target.labels["overmind.review.decision"] === "needs_human"
+            ? {
+                "overmind.review.decision": "",
+                "overmind.task.status":
+                  target.lifecycle === "idle" &&
+                  target.labels["overmind.turn.outcome"] === "completed"
+                    ? "READY_FOR_REVIEW"
+                    : "IN_PROGRESS",
+              }
+            : {}),
+        });
+        return { agreement };
+      }
+      const labels = supervisorReviewLabels(reviewer, target, input, timeline);
+      await this.updateAgentMetadataUnlocked(target.id, { labels });
+      return { agentId: target.id, labels };
+    });
+  }
+
   async updateAgentMetadata(
     agentId: string,
     updates: {
@@ -2383,6 +2462,7 @@ export class AgentManager {
   ): Promise<void> {
     const liveAgent = this.getAgent(agentId);
     if (liveAgent) {
+      assertOvermindReviewUpdate(liveAgent, updates.labels);
       if (updates.title) {
         await this.setTitle(agentId, updates.title);
       }
@@ -2392,6 +2472,13 @@ export class AgentManager {
       return;
     }
 
+    if (
+      updates.labels &&
+      Object.keys(updates.labels).some((key) => key.startsWith("overmind.review."))
+    )
+      throw new Error(
+        "OVERMIND_REVIEW_CONFLICT: reload the agent before reviewing its completed task",
+      );
     await this.writeStoredMetadata(agentId, updates);
   }
 
@@ -2622,6 +2709,8 @@ export class AgentManager {
     const agent = existingAgent;
     const isReplacement = agent.pendingReplacement;
     agent.lastError = undefined;
+    // Some providers omit user-message echoes; Overmind reviews still need a fresh prompt identity.
+    if (overmindRole(agent.config)) agent.lastUserMessageAt = new Date();
 
     const pendingRun = this.runs.createPendingRun(agentId);
 
@@ -3849,9 +3938,22 @@ export class AgentManager {
   private discardRetainedAgentState(agentId: string): void {
     this.timelineStore.delete(agentId);
     this.paseoToolPolicies.delete(agentId);
+    this.agentSkillPolicies.delete(agentId);
     for (const event of this.providerSubagents.deleteParent(agentId)) {
       this.dispatch({ type: "provider_subagent", event });
     }
+  }
+
+  private restoreAgentRuntimePolicies(
+    agentId: string,
+    hadPreviousPaseoToolPolicy: boolean,
+    previousPaseoToolPolicy: ProviderPaseoToolsPolicy | undefined,
+    previousSkillPolicy: AgentLaunchContext["skillPolicy"],
+  ): void {
+    if (hadPreviousPaseoToolPolicy) this.paseoToolPolicies.set(agentId, previousPaseoToolPolicy);
+    else this.paseoToolPolicies.delete(agentId);
+    if (previousSkillPolicy) this.agentSkillPolicies.set(agentId, previousSkillPolicy);
+    else this.agentSkillPolicies.delete(agentId);
   }
 
   private emitClosedAgent(agent: ManagedAgentClosed, options?: { persist?: boolean }): void {
@@ -5234,7 +5336,7 @@ export class AgentManager {
 
     const shouldResolveDefaultModel = options.resolveDefaultModel ?? true;
     if (shouldResolveDefaultModel && !normalized.model) {
-      const defaultModelId = await this.resolveDefaultModelId(normalized);
+      const defaultModelId = await this.resolveDefaultModelId(normalized, options.env);
       if (defaultModelId) {
         normalized.model = defaultModelId;
       }
@@ -5259,6 +5361,14 @@ export class AgentManager {
   private validateToolPolicyServers(config: AgentSessionConfig): void {
     if (!config.toolPolicy) return;
     const serverNames = new Set(Object.keys(config.mcpServers ?? {}));
+    // Paseo is injected after normalization, including on persisted-session reload.
+    if (
+      this.paseoToolsEnabled &&
+      this.mcpBaseUrl &&
+      isPaseoToolPolicyEnabled(this.resolvePaseoToolPolicy(config.provider))
+    ) {
+      serverNames.add("paseo");
+    }
     for (const grant of config.toolPolicy.preapproved) {
       if (!serverNames.has(grant.server)) {
         throw new Error(
@@ -5268,19 +5378,49 @@ export class AgentManager {
     }
   }
 
-  private async resolveDefaultModelId(config: AgentSessionConfig): Promise<string | undefined> {
+  private async resolveDefaultModelId(
+    config: AgentSessionConfig,
+    env?: Record<string, string>,
+  ): Promise<string | undefined> {
     const client = this.clients.get(config.provider);
     if (!client) {
       return undefined;
     }
+    const role = config.featureValues?.overmindRole;
     try {
+      const catalogRequest: {
+        provider: string;
+        cwd?: string;
+        role?: "supervisor" | "lead" | "peer";
+        providerOptions: Record<string, unknown>;
+        env?: Record<string, string>;
+      } = {
+        provider: config.provider,
+        cwd: config.cwd,
+        ...(role === "supervisor" || role === "lead" || role === "peer" ? { role } : {}),
+        // Preserve provider-specific catalog settings while the lifecycle hook
+        // adds the active role's immutable guardrails.
+        providerOptions: config.providerOptions ?? {},
+        env: {
+          ...env,
+          ...(typeof config.featureValues?.overmindHomeRoot === "string"
+            ? { OVERMIND_HOME_ROOT: config.featureValues.overmindHomeRoot }
+            : {}),
+        },
+      } as const;
+      const catalogOptions = this.pluginLifecycle
+        ? await this.pluginLifecycle.before("provider.catalog", catalogRequest)
+        : catalogRequest;
       const catalog = await client.fetchCatalog({
         scope: "workspace",
         cwd: config.cwd,
         force: false,
+        providerOptions: catalogOptions.providerOptions,
+        env: catalogOptions.env,
       });
       return (catalog.models.find((model) => model.isDefault) ?? catalog.models[0])?.id;
-    } catch {
+    } catch (error) {
+      if (role === "supervisor" || role === "lead" || role === "peer") throw error;
       // Provider may not support model listing — leave model undefined.
       return undefined;
     }
@@ -5335,6 +5475,7 @@ export class AgentManager {
       reason: PluginSessionOpenRequest["reason"];
       purpose: PluginSessionOpenRequest["purpose"];
       workspaceId?: string | null;
+      featureValues?: Record<string, unknown>;
     },
   ): Promise<AgentLaunchContext> {
     if (this.pluginLifecycle) {
@@ -5346,9 +5487,37 @@ export class AgentManager {
         reason: opening?.reason ?? "resume",
         purpose: opening?.purpose ?? "interactive",
         env: { ...env },
+        launchArgs: [],
+        overmindOrchestration: true,
+        featureValues: opening?.featureValues,
       };
       const transformed = await this.pluginLifecycle.before("agent.session_open", request);
       env = transformed.env;
+      const context: AgentLaunchContext = {
+        agentId,
+        env: {
+          ...env,
+          PASEO_AGENT_ID: agentId,
+          PASEO_AGENT_CWD: cwd,
+        },
+        launchArgs: transformed.launchArgs ?? [],
+        skillPolicy: transformed.skillPolicy,
+      };
+      if (context.skillPolicy) this.agentSkillPolicies.set(agentId, context.skillPolicy);
+      else this.agentSkillPolicies.delete(agentId);
+      if (
+        this.paseoToolsEnabled &&
+        isPaseoToolPolicyEnabled(paseoToolPolicy) &&
+        client.capabilities.supportsNativePaseoTools &&
+        this.paseoToolCatalogFactory
+      ) {
+        context.paseoTools = await this.paseoToolCatalogFactory({
+          callerAgentId: agentId,
+          paseoToolPolicy,
+          skillPolicy: context.skillPolicy,
+        });
+      }
+      return context;
     }
     const context: AgentLaunchContext = {
       agentId,

@@ -1,4 +1,5 @@
 import { validateProviderOptions } from "../../provider-options.js";
+import { providerRole, roleAllowsSkill, roleDisallowsWebSearch } from "../role-guardrails.js";
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -479,6 +480,8 @@ interface ClaudeAgentSessionOptions {
   handle?: AgentPersistenceHandle;
   agentId?: string;
   launchEnv?: Record<string, string>;
+  launchArgs?: string[];
+  skillPolicy?: AgentLaunchContext["skillPolicy"];
   persistSession?: boolean;
   logger: Logger;
   queryFactory?: ClaudeQueryFactory;
@@ -1615,6 +1618,8 @@ export class ClaudeAgentClient implements AgentClient {
       runtimeSettings: this.runtimeSettings,
       agentId: launchContext?.agentId,
       launchEnv: launchContext?.env,
+      launchArgs: launchContext?.launchArgs,
+      skillPolicy: launchContext?.skillPolicy,
       persistSession: options?.persistSession,
       logger: this.logger,
       queryFactory: this.queryFactory,
@@ -1645,6 +1650,8 @@ export class ClaudeAgentClient implements AgentClient {
       handle,
       agentId: launchContext?.agentId,
       launchEnv: launchContext?.env,
+      launchArgs: launchContext?.launchArgs,
+      skillPolicy: launchContext?.skillPolicy,
       logger: this.logger,
       queryFactory: this.queryFactory,
       resolveBinary: this.resolveBinary,
@@ -2253,6 +2260,8 @@ class ClaudeAgentSession implements AgentSession {
 
   private readonly config: ClaudeAgentConfig;
   private readonly launchEnv?: Record<string, string>;
+  private readonly launchArgs: readonly string[];
+  private readonly skillPolicy?: AgentLaunchContext["skillPolicy"];
   private readonly agentId?: string;
   private readonly defaults?: { agents?: Record<string, AgentDefinition> };
   private readonly runtimeSettings?: ProviderRuntimeSettings;
@@ -2364,6 +2373,8 @@ class ClaudeAgentSession implements AgentSession {
     this.config = config;
     assertClaudeThinkingOptionSupported(config.model, config.thinkingOptionId);
     this.launchEnv = options.launchEnv;
+    this.launchArgs = options.launchArgs ?? [];
+    this.skillPolicy = options.skillPolicy;
     this.agentId = options.agentId;
     this.defaults = options.defaults;
     this.runtimeSettings = options.runtimeSettings;
@@ -2471,6 +2482,22 @@ class ClaudeAgentSession implements AgentSession {
       throw new Error("A foreground turn is already active");
     }
 
+    const typedTexts =
+      typeof prompt === "string"
+        ? [prompt]
+        : prompt.flatMap((block) =>
+            block.type === "text" && !("mimeType" in block) ? [block.text] : [],
+          );
+    for (const text of typedTexts) {
+      const requestedSlash = this.parseSlashCommandInput(text);
+      if (
+        requestedSlash &&
+        classifyClaudeSlashCommand(requestedSlash.commandName) === "skill" &&
+        !roleAllowsSkill(requestedSlash.commandName, this.skillPolicy)
+      ) {
+        throw new Error(`Skill not available for this role: ${requestedSlash.commandName}`);
+      }
+    }
     const slashCommand = this.resolveSlashCommandInvocation(prompt);
     if (slashCommand?.commandName === REWIND_COMMAND_NAME) {
       const turnId = this.createTurnId("foreground");
@@ -2674,6 +2701,13 @@ class ClaudeAgentSession implements AgentSession {
     }
 
     const normalized = isPermissionMode(modeId) ? modeId : "default";
+    const role = providerRole(this.launchEnv);
+    if (
+      ((role === "supervisor" || role === "peer") && normalized !== "plan") ||
+      (role && normalized === "bypassPermissions")
+    ) {
+      throw new Error(`Claude permission mode '${normalized}' is not available for role '${role}'`);
+    }
     assertClaudeModeCanRun(normalized, this.harnessEnvironment);
     const previousMode = this.currentMode;
     const previousQuery = this.query;
@@ -3019,6 +3053,11 @@ class ClaudeAgentSession implements AgentSession {
     const commands = await q.supportedCommands();
     const commandMap = new Map<string, AgentSlashCommand>();
     for (const cmd of commands) {
+      if (
+        classifyClaudeSlashCommand(cmd.name) === "skill" &&
+        !roleAllowsSkill(cmd.name, this.skillPolicy)
+      )
+        continue;
       if (!commandMap.has(cmd.name)) {
         commandMap.set(cmd.name, {
           name: cmd.name,
@@ -3648,7 +3687,42 @@ class ClaudeAgentSession implements AgentSession {
         ...this.runtimeSettings.disallowedTools,
       ];
     }
+    this.applyLaunchGuardrails(base);
     return base;
+  }
+
+  private applyLaunchGuardrails(base: ClaudeOptions): void {
+    const launchDisallowedTools: string[] = [];
+    for (let index = 0; index < this.launchArgs.length; index += 1) {
+      if (this.launchArgs[index] === "--disallowedTools" && this.launchArgs[index + 1]) {
+        launchDisallowedTools.push(...this.launchArgs[index + 1]!.split(/[,\s]+/u).filter(Boolean));
+        index += 1;
+      }
+      if (
+        this.launchArgs[index] === "--permission-mode" &&
+        isPermissionMode(this.launchArgs[index + 1] ?? "")
+      ) {
+        const mode = this.launchArgs[index + 1];
+        if (mode && isPermissionMode(mode)) base.permissionMode = mode;
+        index += 1;
+      }
+    }
+    const role = providerRole(this.launchEnv);
+    if (role) {
+      // SDK defaults and providerOptions must not restore the spawning tool.
+      launchDisallowedTools.push("Task", "Agent");
+      if (roleDisallowsWebSearch(role)) launchDisallowedTools.push("WebSearch", "WebFetch");
+      base.agents = {};
+      // An omitted SDK `skills` option lets Claude rediscover user/project skills.
+      // Role sessions use Paseo's filtered registry, so native discovery is closed.
+      base.skills = [];
+      base.allowDangerouslySkipPermissions = false;
+    }
+    if (launchDisallowedTools.length > 0) {
+      base.disallowedTools = [
+        ...new Set([...(base.disallowedTools ?? []), ...launchDisallowedTools]),
+      ];
+    }
   }
 
   private buildSettingsOptions(
@@ -5032,6 +5106,25 @@ class ClaudeAgentSession implements AgentSession {
     return this.contextUsage.buildResultUsage(message, this.lastRuntimeModel ?? this.config.model);
   }
 
+  private rolePermissionDenial(toolName: string, input: AgentMetadata): string | null {
+    const role = providerRole(this.launchEnv);
+    if (!role) return null;
+    if (toolName === "Task" || toolName === "Agent") {
+      return `Native sub-agents are disabled for Overmind role ${role}`;
+    }
+    if (role !== "supervisor" && toolName === "AskUserQuestion")
+      return "Only the Overmind Supervisor can ask the Human owner";
+    if (toolName !== "Skill") return null;
+    const requestedSkill =
+      (typeof input.skill === "string" && input.skill.trim()) ||
+      (typeof input.name === "string" && input.name.trim()) ||
+      null;
+    if (this.skillPolicy && requestedSkill && roleAllowsSkill(requestedSkill, this.skillPolicy)) {
+      return null;
+    }
+    return `Skill not available for Overmind role ${role}: ${requestedSkill ?? "unknown"}`;
+  }
+
   private handlePermissionRequest: CanUseTool = async (
     toolName,
     input,
@@ -5077,6 +5170,19 @@ class ClaudeAgentSession implements AgentSession {
       provider: "claude",
       request,
     });
+
+    // Claude's CLI flags are the primary guardrail, but the SDK can still
+    // route a native tool request through canUseTool (for example when a
+    // permission rule is changed during a live session). Keep the runtime
+    // callback fail-closed so a role cannot regain native sub-agents or a
+    // filtered skill through that alternate path.
+    const roleDenial = this.rolePermissionDenial(toolName, input);
+    if (roleDenial) {
+      return this.resolveDeniedPermission(request, {
+        behavior: "deny",
+        message: roleDenial,
+      });
+    }
 
     if (this.permissionClearingSteerUuids.size > 0) {
       return this.resolveDeniedPermission(request, {

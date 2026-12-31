@@ -41,6 +41,12 @@ import {
 } from "../agent-sdk-types.js";
 import { importSessionFromPersistence } from "../provider-session-import.js";
 import { runProviderRefreshActivity } from "../provider-refresh-deadline.js";
+import {
+  providerRole,
+  roleAllowsSkill,
+  roleDisallowsWebSearch,
+  type ProviderRole,
+} from "./role-guardrails.js";
 import type { Logger } from "pino";
 
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
@@ -127,6 +133,20 @@ function assertChildWithPipes(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === "object" && !Array.isArray(value);
+}
+
+function applyCodexRoleProviderOptions(
+  options: CodexProviderOptions,
+  role: ProviderRole | undefined,
+): CodexProviderOptions {
+  if (!role) return options;
+  return {
+    ...options,
+    features: { ...options.features, multi_agent_v2: false },
+    ...(role === "supervisor" ? { sandbox_mode: "read-only" } : {}),
+    ...(role === "peer" ? { sandbox_mode: "read-only" } : {}),
+    ...(roleDisallowsWebSearch(role) ? { web_search: "disabled" } : {}),
+  };
 }
 
 function isArchivedCodexThreadResumeError(error: unknown, threadId: string): boolean {
@@ -272,6 +292,7 @@ interface CodexAppServerClientLike {
 
 interface CodexAppServerAgentDeps {
   environment?: Record<string, string>;
+  skillPolicy?: AgentLaunchContext["skillPolicy"];
   workspaceGitService?: Pick<WorkspaceGitService, "resolveRepoRoot">;
   customProvider?: {
     id: string;
@@ -3557,8 +3578,10 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     this.hasWorkflowModeOverride = config.modeId !== undefined;
     this.currentMode = config.modeId ?? DEFAULT_CODEX_MODE_ID;
-    this.providerOptions =
-      validateProviderOptions("codex", CodexProviderOptionsSchema, config.providerOptions) ?? {};
+    this.providerOptions = applyCodexRoleProviderOptions(
+      validateProviderOptions("codex", CodexProviderOptionsSchema, config.providerOptions) ?? {},
+      providerRole(deps.environment),
+    );
     this.config = config;
     this.harnessEnvironment = deps.environment ?? buildCodexAppServerEnv();
     this.asyncQuestions = new CodexAsyncQuestions(resumeHandle?.metadata?.asyncQuestions);
@@ -3777,7 +3800,9 @@ export class CodexAppServerAgentSession implements AgentSession {
         const list = Array.isArray(entryRecord?.skills) ? entryRecord.skills : [];
         allSkills.push(...list);
       }
-      this.cachedSkills = enabledCodexSkills(allSkills);
+      this.cachedSkills = enabledCodexSkills(allSkills).filter((skill) =>
+        roleAllowsSkill(skill.name, this.deps.skillPolicy),
+      );
     } catch (error) {
       this.logger.trace(
         {
@@ -4134,6 +4159,9 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (!parsed) {
       return null;
     }
+    if (!roleAllowsSkill(parsed.commandName, this.deps.skillPolicy)) {
+      throw new Error(`Skill not available for this role: ${parsed.commandName}`);
+    }
     try {
       const commands = await this.listCommands();
       return commands.some((command) => command.name === parsed.commandName) ? parsed : null;
@@ -4150,6 +4178,9 @@ export class CodexAppServerAgentSession implements AgentSession {
     commandName: string,
     args?: string,
   ): Promise<CodexPromptInput> {
+    if (!roleAllowsSkill(commandName, this.deps.skillPolicy)) {
+      throw new Error(`Skill not available for this role: ${commandName}`);
+    }
     if (commandName.startsWith("prompts:")) {
       const promptName = commandName.slice("prompts:".length);
       const promptPath = path.join(this.codexHome, "prompts", `${promptName}.md`);
@@ -5102,9 +5133,12 @@ export class CodexAppServerAgentSession implements AgentSession {
         kind: "command",
       });
     }
-    return [...builtin, ...appServerSkills, ...fallbackSkills, ...prompts].sort((a, b) =>
-      a.name.localeCompare(b.name),
-    );
+    return [...builtin, ...appServerSkills, ...fallbackSkills, ...prompts]
+      .filter(
+        (command) =>
+          command.kind !== "skill" || roleAllowsSkill(command.name, this.deps.skillPolicy),
+      )
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   tryHandleOutOfBand(
@@ -5353,6 +5387,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (this.deps.customCodexConfig) {
       Object.assign(innerConfig, this.deps.customCodexConfig);
     }
+    if (providerRole(this.harnessEnvironment)) {
+      innerConfig.features = { ...toObjectRecord(innerConfig.features), multi_agent_v2: false };
+      if (this.providerOptions.sandbox_mode)
+        innerConfig.sandbox_mode = this.providerOptions.sandbox_mode;
+    }
     if (this.config.mcpServers) {
       const mcpServers: Record<string, CodexMcpServerConfig> = {};
       for (const [name, serverConfig] of Object.entries(this.config.mcpServers)) {
@@ -5367,6 +5406,11 @@ export class CodexAppServerAgentSession implements AgentSession {
   private async buildUserInput(prompt: CodexPromptInput): Promise<CodexAppServerUserInput[]> {
     if (typeof prompt === "string") {
       return [toCodexTextInput(prompt)];
+    }
+    for (const block of prompt) {
+      if (block.type === "skill" && !roleAllowsSkill(block.name, this.deps.skillPolicy)) {
+        throw new Error(`Skill not available for this role: ${block.name}`);
+      }
     }
     return await codexAppServerTurnInputFromPrompt(prompt, this.logger);
   }
@@ -7236,10 +7280,15 @@ export class CodexAppServerAgentClient implements AgentClient {
 
   private async spawnAppServer(
     launchEnv?: Record<string, string>,
-    options?: { goalsEnabled?: boolean; agentId?: string; environment?: Record<string, string> },
+    options?: {
+      goalsEnabled?: boolean;
+      agentId?: string;
+      environment?: Record<string, string>;
+      launchArgs?: string[];
+    },
   ): Promise<ChildProcessWithoutNullStreams> {
     const launchPrefix = await resolveCodexLaunchPrefix(this.runtimeSettings);
-    const args = [...launchPrefix.args, "app-server"];
+    const args = [...launchPrefix.args, ...(options?.launchArgs ?? []), "app-server"];
     if (options?.goalsEnabled) {
       args.push("--enable", "goals");
     }
@@ -7286,8 +7335,13 @@ export class CodexAppServerAgentClient implements AgentClient {
           goalsEnabled,
           agentId: launchContext?.agentId,
           environment,
+          launchArgs: launchContext?.launchArgs,
         }),
-      { ...this.sessionDeps(launchContext?.env), environment },
+      {
+        ...this.sessionDeps(launchContext?.env),
+        environment,
+        skillPolicy: launchContext?.skillPolicy,
+      },
       options?.persistSession === false,
       goalsEnabled,
       autoReviewEnabled,
@@ -7323,8 +7377,13 @@ export class CodexAppServerAgentClient implements AgentClient {
           goalsEnabled,
           agentId: launchContext?.agentId,
           environment,
+          launchArgs: launchContext?.launchArgs,
         }),
-      { ...this.sessionDeps(launchContext?.env), environment },
+      {
+        ...this.sessionDeps(launchContext?.env),
+        environment,
+        skillPolicy: launchContext?.skillPolicy,
+      },
       false,
       goalsEnabled,
       autoReviewEnabled,
@@ -7402,11 +7461,11 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   async fetchCatalog(
-    _options: FetchCatalogOptions,
+    options: FetchCatalogOptions,
     context?: ProviderRefreshContext,
   ): Promise<ProviderCatalog> {
     const [models, autoReviewEnabled] = await Promise.all([
-      this.fetchModelsFromAppServer(context),
+      this.fetchModelsFromAppServer(context, options.providerOptions, options.env),
       runProviderRefreshActivity(context, "version", () =>
         this.resolveAutoReviewEnabled(context?.signal),
       ),
@@ -7428,6 +7487,8 @@ export class CodexAppServerAgentClient implements AgentClient {
 
   private async fetchModelsFromAppServer(
     context?: ProviderRefreshContext,
+    providerOptions?: Record<string, unknown>,
+    env?: Record<string, string>,
   ): Promise<AgentModelDefinition[]> {
     // Codex model/list is global to the app server in this flow; cwd/force are intentionally ignored.
     let client: CodexAppServerClient | undefined;
@@ -7442,7 +7503,12 @@ export class CodexAppServerAgentClient implements AgentClient {
 
     try {
       await runProviderRefreshActivity(context, "app-server.start", async () => {
-        const child = await this.spawnAppServer();
+        const child = await this.spawnAppServer(env, {
+          launchArgs:
+            providerOptions?.multi_agent_version === "disabled"
+              ? ["-c", "features.multi_agent_v2=false"]
+              : undefined,
+        });
         client = new CodexAppServerClient(child, this.logger);
         if (context?.signal.aborted) await dispose();
       });

@@ -12,6 +12,8 @@ interface Message {
   unarchive?: boolean;
   clearPendingPermissions?: boolean;
   activeTurnBehavior?: "steer" | "interrupt";
+  /** Hold the message until the recipient is idle before dispatching. */
+  queueIfBusy?: boolean;
   beforeDispatch?: () => void;
   onDispatch?: (disposition: PromptDispatchDisposition) => void;
 }
@@ -33,6 +35,7 @@ interface DispatchRequest {
   sessionMode?: string;
   clearPendingPermissions: boolean;
   unarchive: boolean;
+  queueIfBusy?: boolean;
   onDispatch(disposition: PromptDispatchDisposition): void;
 }
 interface Dependencies {
@@ -40,6 +43,12 @@ interface Dependencies {
   onError(error: unknown, request: DispatchRequest): void;
   /** Return a cancellation function. Production uses the daemon's event loop. */
   schedule?: (delayMs: number, callback: () => void) => () => void;
+  /** Fail closed for queueIfBusy messages when the recipient is still active. */
+  isRecipientIdle?: (recipientId: string) => boolean;
+}
+
+function effectiveActiveTurnBehavior(message: Message): "steer" | "interrupt" {
+  return message.queueIfBusy ? "interrupt" : (message.activeTurnBehavior ?? "steer");
 }
 export interface AgentMessageDelivery {
   enqueue(message: Message): Receipt;
@@ -76,10 +85,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       recipientId,
       messageIds: messages.map((message) => message.receipt.messageId),
       prompt,
-      activeTurnBehavior: messages[0]!.activeTurnBehavior ?? "steer",
+      activeTurnBehavior: effectiveActiveTurnBehavior(messages[0]!),
       sessionMode: messages.find((message) => message.sessionMode)?.sessionMode,
       clearPendingPermissions: messages.some((message) => message.clearPendingPermissions),
       unarchive: messages.some((message) => message.unarchive !== false),
+      queueIfBusy: messages.some((message) => message.queueIfBusy === true),
       onDispatch: (disposition) => {
         for (const message of messages) {
           try {
@@ -113,9 +123,22 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       .catch(() => undefined);
   }
 
-  function flush(recipientId: string): void {
+  function flush(recipientId: string, force = false): void {
     const entry = pending.get(recipientId);
     if (!entry) return;
+    if (
+      !force &&
+      entry.messages.some(
+        (message) =>
+          message.queueIfBusy === true &&
+          dependencies.isRecipientIdle !== undefined &&
+          !dependencies.isRecipientIdle(recipientId),
+      )
+    ) {
+      entry.cancel();
+      entry.cancel = schedule(250, () => flush(recipientId));
+      return;
+    }
     pending.delete(recipientId);
     entry.cancel();
     let group: Admitted[] = [];
@@ -124,7 +147,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       // Explicitly conflicting send options require separate, ordered dispatches.
       if (
         group.length &&
-        ((message.activeTurnBehavior ?? "steer") !== (group[0]!.activeTurnBehavior ?? "steer") ||
+        (effectiveActiveTurnBehavior(message) !== effectiveActiveTurnBehavior(group[0]!) ||
           (mode && message.sessionMode && mode !== message.sessionMode))
       ) {
         dispatch(recipientId, group);
@@ -180,7 +203,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     close() {
       if (closing) return closing;
       closed = true;
-      for (const recipientId of pending.keys()) flush(recipientId);
+      for (const recipientId of pending.keys()) flush(recipientId, true);
       // Each failure is reported and rejects its receipts; shutdown still drains other recipients.
       closing = Promise.allSettled(dispatching.values()).then(() => undefined);
       return closing;

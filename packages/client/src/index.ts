@@ -383,6 +383,8 @@ export interface PaseoAgentHandle {
    * rejecting.
    */
   commands(options?: PaseoAgentCommandsOptions): Promise<PaseoAgentCommandsResult>;
+  /** Sets the user-visible name and/or labels. Omitted fields stay as they are. */
+  update(updates: { name?: string; labels?: Record<string, string> }): Promise<void>;
   archive(): Promise<{ archivedAt: string }>;
   detach(): Promise<void>;
   subscribe(handler: (update: PaseoAgentUpdate) => void): () => void;
@@ -432,6 +434,8 @@ export interface PaseoProviderUsageOptions {
 export interface PaseoProviderListOptions {
   cwd?: string;
   requestId?: string;
+  /** Role-specific catalog discovery uses the role's isolated provider home. */
+  role?: "supervisor" | "lead" | "peer";
 }
 
 export interface PaseoProviderRefreshOptions {
@@ -1010,6 +1014,9 @@ function createAgentHandleFactory(
         return result;
       },
       commands: (options) => daemonClient.listCommands({ agentId: id, ...options }),
+      update: async (updates) => {
+        await daemonClient.updateAgent(id, updates);
+      },
       archive: async () => {
         const result = await daemonClient.archiveAgent(id);
         if (current) {

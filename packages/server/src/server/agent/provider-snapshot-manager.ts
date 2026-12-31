@@ -17,6 +17,7 @@ import {
   type AgentMode,
   type AgentModelDefinition,
   type AgentProvider,
+  type ProviderCatalog as AgentProviderCatalog,
   type FetchCatalogOptions,
   type ProviderSnapshotEntry,
 } from "./agent-sdk-types.js";
@@ -50,6 +51,14 @@ import {
   validateAgentConfigurationAgainstProvider,
 } from "./agent-configuration-validator.js";
 import type { ProviderRegistration } from "@getpaseo/plugin/server/provider";
+import type { PluginBeforeRequests } from "@getpaseo/plugin/server";
+
+interface ProviderCatalogLifecycle {
+  before(
+    name: "provider.catalog",
+    request: PluginBeforeRequests["provider.catalog"],
+  ): Promise<PluginBeforeRequests["provider.catalog"]>;
+}
 import { PluginAgentClientRegistry } from "./plugin-provider.js";
 
 const DEFAULT_REFRESH_TIMEOUT_MS = 120_000;
@@ -122,6 +131,7 @@ export interface ProviderSnapshotManagerOptions {
   refreshTimeoutMs?: number;
   diagnosticTimeoutMs?: number;
   openCodeBridge?: OpenCodeBridge;
+  pluginLifecycle?: ProviderCatalogLifecycle;
 }
 
 interface ProviderSnapshotRefreshOptions {
@@ -154,6 +164,7 @@ interface ProviderSnapshotProviderOptions {
   cwd?: string | null;
   provider: AgentProvider;
   wait?: boolean;
+  role?: "supervisor" | "lead" | "peer";
 }
 
 export interface ResolveProviderCreateConfigOptions {
@@ -253,6 +264,7 @@ export class ProviderSnapshotManager {
   private providerClients: Record<AgentProvider, AgentClient>;
   private readonly ownedClients = new Set<AgentClient>();
   private readonly pluginProviders: PluginAgentClientRegistry;
+  private readonly pluginLifecycle?: ProviderCatalogLifecycle;
   private pluginProvidersSettled = false;
 
   constructor(options: ProviderSnapshotManagerOptions) {
@@ -260,6 +272,7 @@ export class ProviderSnapshotManager {
     this.pluginProviders = new PluginAgentClientRegistry(
       options.logger.child({ module: "plugin-providers" }),
     );
+    this.pluginLifecycle = options.pluginLifecycle;
     this.workspaceGitService = options.workspaceGitService;
     this.managedProcesses = options.managedProcesses;
     this.openCodeBridge = options.openCodeBridge;
@@ -522,8 +535,65 @@ export class ProviderSnapshotManager {
   }
 
   async listModels(input: ProviderSnapshotProviderOptions): Promise<AgentModelDefinition[]> {
+    if (input.role) {
+      const catalog = await this.fetchRoleCatalog(input);
+      return filterSelectableAgentModels(normalizeAgentModelCatalog(catalog.models));
+    }
     const entry = await this.getReadyProvider(input);
     return filterSelectableAgentModels(entry.models);
+  }
+
+  /**
+   * Fetch a catalog under a role policy without touching the shared provider
+   * snapshot/cache. Role homes and provider options are deliberately request
+   * scoped so a Lead/Peer lookup cannot contaminate the unscoped catalog.
+   */
+  private async fetchRoleCatalog(
+    input: ProviderSnapshotProviderOptions,
+  ): Promise<AgentProviderCatalog> {
+    const definition = this.requireProvider(input.provider);
+    if (!definition.enabled) {
+      throw new Error(`Provider '${input.provider}' is disabled`);
+    }
+    const client = this.ensureClient(input.provider, definition);
+    const target = input.cwd
+      ? createWorkspaceSnapshotTarget(resolveSnapshotCwd(expandTilde(input.cwd)))
+      : createGlobalSnapshotTarget();
+    const baseOptions = createFetchCatalogOptions(target.catalogScope, false);
+    const request = {
+      provider: input.provider,
+      ...(input.cwd ? { cwd: target.snapshotCwd } : {}),
+      role: input.role,
+      providerOptions: {},
+      env: definition.configuration?.runtimeSettings?.env,
+    } as const;
+    const transformed = this.pluginLifecycle
+      ? await this.pluginLifecycle.before("provider.catalog", request)
+      : request;
+    const catalogOptions: FetchCatalogOptions = {
+      ...baseOptions,
+      providerOptions: transformed.providerOptions,
+      env: transformed.env,
+    };
+
+    const catalog = await runProviderRefreshWithDeadline({
+      label: definition.label,
+      timeoutMs: this.refreshTimeoutMs,
+      operation: async (context) => {
+        const available = await context.runActivity("availability", () =>
+          raceProviderRefreshAbort(
+            context.signal,
+            client.isAvailable(context.signal, catalogOptions),
+          ),
+        );
+        if (!available) return null;
+        return definition.fetchCatalog(catalogOptions, client, context);
+      },
+    });
+    if (!catalog) {
+      throw new Error(`Provider '${input.provider}' is not available`);
+    }
+    return catalog;
   }
 
   async listModes(input: ProviderSnapshotProviderOptions): Promise<AgentMode[]> {

@@ -113,7 +113,7 @@ export class OpenCodeV2AgentClient implements AgentClient {
         title: config.title,
         agent: config.modeId ?? "build",
         model: config.model ? modelRef(config.model, config.thinkingOptionId) : undefined,
-        permissions: permissionRules(config),
+        permissions: permissionRules(config, launch),
       });
       return await this.attach(connection, info, config, launch, options?.persistSession !== false);
     } catch (error) {
@@ -144,7 +144,7 @@ export class OpenCodeV2AgentClient implements AgentClient {
       const info = await connection.client.session.get({
         sessionID: handle.nativeHandle ?? handle.sessionId,
       });
-      await applyResumeOverrides(connection.client, info, overrides);
+      await applyResumeOverrides(connection.client, info, overrides, launch);
       return await this.attach(connection, info, config, launch, true);
     } catch (error) {
       await connection.release();

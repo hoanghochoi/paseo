@@ -26,7 +26,12 @@ export const lifecycleEventNames = [
   "workspace.created",
   "workspace.archived",
 ] as const;
-export const beforeHookNames = ["agent.create", "agent.session_open", "workspace.create"] as const;
+export const beforeHookNames = [
+  "agent.create",
+  "agent.session_open",
+  "provider.catalog",
+  "workspace.create",
+] as const;
 
 const beforeSchemas = {
   "agent.create": CreateAgentRequestMessageSchema.pick({ config: true, env: true }).strict(),
@@ -39,6 +44,25 @@ const beforeSchemas = {
       reason: z.enum(["create", "resume", "refresh", "import"]),
       purpose: z.enum(["interactive", "history"]),
       env: z.record(z.string(), z.string()),
+      launchArgs: z.array(z.string()).optional(),
+      overmindOrchestration: z.boolean().optional(),
+      skillPolicy: z
+        .object({
+          allowed: z.array(z.string()),
+          denied: z.array(z.string()),
+        })
+        .strict()
+        .optional(),
+      featureValues: z.record(z.string(), z.unknown()).optional(),
+    })
+    .strict(),
+  "provider.catalog": z
+    .object({
+      provider: z.string(),
+      cwd: z.string().optional(),
+      role: z.enum(["supervisor", "lead", "peer"]).optional(),
+      providerOptions: z.record(z.string(), z.unknown()),
+      env: z.record(z.string(), z.string()).optional(),
     })
     .strict(),
   "workspace.create": WorkspaceCreateRequestSchema.omit({ type: true, requestId: true }).strict(),
@@ -79,6 +103,7 @@ export function describeHookAgent(agent: {
   cwd: string;
   title?: string | null;
   labels: Record<string, string>;
+  lastUserMessageAt?: Date | string | null;
 }): PluginHookAgent {
   return {
     id: agent.id,
@@ -87,6 +112,14 @@ export function describeHookAgent(agent: {
     provider: agent.provider,
     cwd: agent.cwd,
     title: agent.title ?? null,
+    ...(agent.lastUserMessageAt !== undefined
+      ? {
+          lastUserMessageAt:
+            agent.lastUserMessageAt instanceof Date
+              ? agent.lastUserMessageAt.toISOString()
+              : agent.lastUserMessageAt,
+        }
+      : {}),
   };
 }
 
@@ -139,14 +172,16 @@ export function validateBeforeResult<Name extends keyof PluginBeforeRequests>(
     const previous = beforeSchemas["agent.session_open"].parse(input);
     const next = beforeSchemas["agent.session_open"].parse(result);
     if (
+      previous.overmindOrchestration !== next.overmindOrchestration ||
       previous.agentId !== next.agentId ||
       previous.workspaceId !== next.workspaceId ||
       previous.provider !== next.provider ||
       previous.cwd !== next.cwd ||
       previous.reason !== next.reason ||
-      previous.purpose !== next.purpose
+      previous.purpose !== next.purpose ||
+      JSON.stringify(previous.featureValues) !== JSON.stringify(next.featureValues)
     ) {
-      throw new Error("agent.session_open hooks can only change env");
+      throw new Error("agent.session_open hooks can only change env, launchArgs, or skillPolicy");
     }
   }
   if (name === "agent.create") {

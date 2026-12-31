@@ -1,3 +1,4 @@
+import { openOvermindReview } from "../support/helpers/overmind";
 import path from "node:path";
 import type { Locator, Page } from "@playwright/test";
 import { expect, test } from "../support/fixtures";
@@ -480,4 +481,196 @@ test.describe("Plugin sidebar items", () => {
       await expectReleased(released, second);
     });
   });
+});
+
+test("Overmind reviews require evidence, persist on reload and reject stale turns", async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(180_000);
+  const review = await openOvermindReview(page);
+  try {
+    const accept = page.getByRole("button", { name: "Accept task Review candidate", exact: true });
+    await expect(accept).toBeVisible();
+    await expect(page.getByText("Notebook chưa có entry cho workspace đang mở")).toBeVisible();
+    await accept.click();
+    await expect(page.getByRole("alert")).toContainText("Nhập bằng chứng");
+    await page
+      .getByRole("textbox", { name: "Review evidence for Review candidate" })
+      .fill("Reviewed architecture and artifact; checks passed");
+    await accept.click();
+    await expect(
+      page.getByText("Đã nghiệm thu · Reviewed architecture and artifact; checks passed"),
+    ).toBeVisible();
+    await page.screenshot({
+      path: testInfo.outputPath("overmind-accepted-desktop.png"),
+      fullPage: true,
+    });
+    await page.reload();
+    await expect(
+      page.getByText("Đã nghiệm thu · Reviewed architecture and artifact; checks passed"),
+    ).toBeVisible();
+    const oldTurn = (await review.client.fetchAgent(review.agentId))!.agent.labels[
+      "overmind.turn.id"
+    ];
+    await review.client.sendMessage(review.agentId, "Review the revised architecture.");
+    await review.client.waitForFinish(review.agentId);
+    await expect(accept).toBeVisible();
+    await expect(
+      page.getByText("Đã nghiệm thu · Reviewed architecture and artifact; checks passed"),
+    ).toHaveCount(0);
+    await expect(
+      review.client.invokePluginRpc("paseo-plugin-overmind", "task.review", {
+        agentId: review.agentId,
+        turnId: oldTurn,
+        decision: "accepted",
+        evidence: "Stale decision",
+      }),
+    ).rejects.toThrow();
+    await page
+      .getByRole("textbox", { name: "Review evidence for Review candidate" })
+      .fill("Missing boundary coverage");
+    await page.getByRole("button", { name: "Reopen task Review candidate", exact: true }).click();
+    await expect(page.getByText("Đã mở lại · Missing boundary coverage")).toBeVisible();
+    await page.screenshot({
+      path: testInfo.outputPath("overmind-reopened-desktop.png"),
+      fullPage: true,
+    });
+  } finally {
+    await review.close();
+  }
+});
+
+test("Overmind preserves review evidence when the live daemon rejects a stale decision", async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(180_000);
+  const review = await openOvermindReview(page);
+  try {
+    const evidence = page.getByRole("textbox", { name: "Review evidence for Review candidate" });
+    await evidence.fill("Keep this evidence after the conflict");
+    review.holdUpdates(true);
+    await review.client.sendMessage(review.agentId, "Review another artifact.");
+    await review.client.waitForFinish(review.agentId);
+    await page.getByRole("button", { name: "Accept task Review candidate", exact: true }).click();
+    await expect(page.getByRole("alert")).toContainText("Task changed");
+    await expect(evidence).toHaveValue("Keep this evidence after the conflict");
+    await page.screenshot({
+      path: testInfo.outputPath("overmind-stale-review.png"),
+      fullPage: true,
+    });
+    review.holdUpdates(false);
+    await page.reload();
+    await page
+      .getByRole("textbox", { name: "Review evidence for Review candidate" })
+      .fill("Fresh artifact checked");
+    await page.getByRole("button", { name: "Accept task Review candidate", exact: true }).click();
+    await expect(page.getByText("Đã nghiệm thu · Fresh artifact checked")).toBeVisible();
+  } finally {
+    await review.close();
+  }
+});
+
+test("Overmind task review fits a phone viewport", async ({ page }, testInfo) => {
+  test.setTimeout(180_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  const review = await openOvermindReview(page);
+  try {
+    await expect(page.getByText("Không có seat ở trạng thái này", { exact: true })).toHaveCount(0);
+    await page
+      .getByRole("textbox", { name: "Review evidence for Review candidate" })
+      .fill("Compact layout review complete");
+    await page.getByRole("button", { name: "Accept task Review candidate", exact: true }).click();
+    await expect(page.getByText("Đã nghiệm thu · Compact layout review complete")).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+      390,
+    );
+    await page.screenshot({
+      path: testInfo.outputPath("overmind-accepted-phone-dark.png"),
+      fullPage: true,
+    });
+  } finally {
+    await review.close();
+  }
+});
+
+test("Overmind Supervisor accepts agreed work and asks the Human only for a scope change", async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(240_000);
+  const review = await openOvermindReview(page, true);
+  try {
+    const agreementInput = {
+      action: "agreement",
+      agentId: review.agentId,
+      scope: "Review architecture",
+      acceptanceCriteria: ["Artifact reviewed"],
+      humanQuotes: ["Review the architecture"],
+    };
+    const { agreement } = (await review.supervisorTool(agreementInput)) as {
+      agreement: { id: string };
+    };
+    const context = (await review.supervisorTool({
+      action: "context",
+      agentId: review.agentId,
+    })) as { turnId: string };
+    const decision = {
+      action: "review",
+      agentId: review.agentId,
+      turnId: context.turnId,
+      agreementId: agreement.id,
+      decision: "accepted",
+      scope: "within_agreement",
+      evidence: "Sup inspected the artifact",
+      checks: [{ criterion: "Artifact reviewed", evidence: "Architecture matches agreed scope" }],
+    };
+    await review.supervisorTool(decision);
+    await expect(page.getByText("Đã nghiệm thu · Sup inspected the artifact")).toBeVisible();
+    await expect(page.getByText("Người đánh giá: Supervisor")).toBeVisible();
+    await page.getByText("Đã nghiệm thu · Sup inspected the artifact").scrollIntoViewIfNeeded();
+    await page.screenshot({ path: testInfo.outputPath("supervisor-accepted.png"), fullPage: true });
+    await review.supervisorTool({
+      ...decision,
+      decision: "needs_human",
+      scope: "change_required",
+      requestedChange: "Change API behavior",
+      evidence: "The agreed contract cannot satisfy the new case",
+      checks: [],
+    });
+    await expect(
+      page.getByText(/Chờ human quyết định thay đổi ngoài phạm vi đã thống nhất/),
+    ).toContainText("Change API behavior");
+    await expect(page.getByText("Đã nghiệm thu · Sup inspected the artifact")).toHaveCount(0);
+    await page.reload();
+    await expect(
+      page.getByText(/Chờ human quyết định thay đổi ngoài phạm vi đã thống nhất/),
+    ).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page
+      .getByText(/Chờ human quyết định thay đổi ngoài phạm vi đã thống nhất/)
+      .scrollIntoViewIfNeeded();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+      390,
+    );
+    await page.screenshot({
+      path: testInfo.outputPath("supervisor-needs-human-phone.png"),
+      fullPage: true,
+    });
+    await expect(review.supervisorTool(decision)).rejects.toThrow("human input");
+    await review.client.sendMessage(review.supervisorId, "Allow the API change.");
+    await review.client.waitForFinish(review.supervisorId);
+    const revised = (await review.supervisorTool({
+      ...agreementInput,
+      scope: "Review changed API",
+      humanQuotes: ["Allow the API change"],
+    })) as { agreement: { id: string } };
+    await review.supervisorTool({ ...decision, agreementId: revised.agreement.id });
+    await expect(
+      page.getByText(/Chờ human quyết định thay đổi ngoài phạm vi đã thống nhất/),
+    ).toHaveCount(0);
+    await expect(page.getByText("Đã nghiệm thu · Sup inspected the artifact")).toBeVisible();
+  } finally {
+    await review.close();
+  }
 });

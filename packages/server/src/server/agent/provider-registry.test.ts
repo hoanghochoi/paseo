@@ -8,6 +8,7 @@ import type {
   AgentModelDefinition,
   AgentMode,
   AgentSessionConfig,
+  FetchCatalogOptions,
   ProviderCatalog,
 } from "./agent-sdk-types.js";
 
@@ -20,6 +21,52 @@ const CLAUDE_CUSTOM_THINKING_FIELDS = {
   ],
   defaultThinkingOptionId: "high",
 } satisfies Partial<AgentModelDefinition>;
+
+test("an alias resumes the session's original provider after its launch profile changes", async () => {
+  const { buildProviderRegistry } = await import("./provider-registry.js");
+  const { ClaudeAgentClient } = await import("./providers/claude/agent.js");
+  const { CodexAppServerAgentClient } = await import("./providers/codex-app-server-agent.js");
+  const nativeResume = vi
+    .spyOn(ClaudeAgentClient.prototype, "resumeSession")
+    .mockRejectedValueOnce(new Error("original Claude session reached"));
+  const wrongResume = vi.spyOn(CodexAppServerAgentClient.prototype, "resumeSession");
+  const registry = buildProviderRegistry(createTestLogger(), {
+    providerOverrides: { "overmind-lead": { extends: "codex", label: "Lead" } },
+  });
+  const client = registry["overmind-lead"]!.createClient(createTestLogger());
+  try {
+    await expect(
+      client.resumeSession(
+        {
+          provider: "overmind-lead",
+          sessionId: "old-session",
+          nativeHandle: "claude-session",
+          metadata: { provider: "claude" },
+        },
+        { provider: "overmind-lead", cwd: process.cwd(), modeId: "bypassPermissions" },
+        undefined,
+        { purpose: "history" },
+      ),
+    ).rejects.toThrow("original Claude session reached");
+    expect(nativeResume).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "claude", nativeHandle: "claude-session" }),
+      expect.objectContaining({ provider: "claude", modeId: "bypassPermissions" }),
+      undefined,
+      expect.any(Object),
+    );
+    expect(wrongResume).not.toHaveBeenCalled();
+    await expect(
+      client.resumeSession(
+        { provider: "overmind-lead", sessionId: "old-session", metadata: { provider: "claude" } },
+        { provider: "overmind-lead", cwd: process.cwd() },
+      ),
+    ).rejects.toThrow("interactive resume requires the original provider profile");
+  } finally {
+    nativeResume.mockRestore();
+    wrongResume.mockRestore();
+    await client.shutdown?.();
+  }
+});
 
 const mockState = vi.hoisted(() => {
   interface ConstructorEntry {
@@ -1789,5 +1836,32 @@ describe("fetchCatalog", () => {
     expect(injectedClient.fetchCatalog).toHaveBeenCalledTimes(1);
     expect(catalog.models.map((model) => model.id)).toEqual(["catalog-model"]);
     expect(catalog.modes.map((mode) => mode.id)).toEqual(["ask"]);
+  });
+
+  test("preserves role providerOptions when wrapping fetchCatalog", async () => {
+    const injectedClient = {
+      provider: "codex",
+      capabilities: {},
+      fetchCatalog: vi.fn(async (_options: FetchCatalogOptions) => ({
+        models: [{ provider: "codex", id: "role-model", label: "Role Model" }],
+        modes: [],
+      })),
+      isAvailable: vi.fn(async () => true),
+    } satisfies Partial<AgentClient> as AgentClient;
+
+    const registry = buildProviderRegistry(logger);
+    await registry.codex.fetchCatalog(
+      {
+        cwd: "/tmp/catalog",
+        force: false,
+        providerOptions: { multi_agent_version: "disabled" },
+      },
+      injectedClient,
+    );
+
+    expect(injectedClient.fetchCatalog).toHaveBeenCalledTimes(1);
+    expect(injectedClient.fetchCatalog.mock.calls[0]?.[0]).toMatchObject({
+      providerOptions: { multi_agent_version: "disabled" },
+    });
   });
 });

@@ -887,6 +887,124 @@ describe("ClaudeAgentSession features", () => {
     await session.close();
   });
 
+  test("role launch guardrails reach Claude SDK options and cannot enable native agents", async () => {
+    const { queryFactory } = createQueryMock();
+    const client = new ClaudeAgentClient({
+      logger,
+      queryFactory,
+      resolveBinary: async () => "/test/claude/bin",
+    });
+    const session = await client.createSession(
+      {
+        provider: "claude",
+        cwd: process.cwd(),
+        modeId: "default",
+        providerOptions: { disallowedTools: ["WebSearch"] },
+      },
+      {
+        env: { OVERMIND_ROLE: "supervisor", CLAUDE_CONFIG_DIR: "/isolated/supervisor" },
+        launchArgs: [
+          "--permission-mode",
+          "plan",
+          "--disallowedTools",
+          "Task,Agent",
+          "--disallowedTools",
+          "Edit,Write,Bash",
+        ],
+        skillPolicy: { allowed: ["code_writer"], denied: ["room-*"] },
+      },
+    );
+    try {
+      await (session as unknown as { ensureQuery(): Promise<unknown> }).ensureQuery();
+      expect(queryFactory.mock.calls[0]?.[0].options).toMatchObject({
+        permissionMode: "plan",
+        agents: {},
+        allowDangerouslySkipPermissions: false,
+        skills: [],
+        disallowedTools: expect.arrayContaining([
+          "WebSearch",
+          "Task",
+          "Agent",
+          "Edit",
+          "Write",
+          "Bash",
+        ]),
+        env: expect.objectContaining({ CLAUDE_CONFIG_DIR: "/isolated/supervisor" }),
+      });
+      const canUseTool = queryFactory.mock.calls[0]?.[0].options.canUseTool;
+      if (!canUseTool) throw new Error("Expected canUseTool callback");
+      await expect(
+        canUseTool(
+          "Task",
+          { description: "spawn a helper" },
+          {
+            signal: new AbortController().signal,
+            toolUseID: "native-task",
+          },
+        ),
+      ).resolves.toMatchObject({
+        behavior: "deny",
+        message: expect.stringContaining("Native sub-agents are disabled"),
+      });
+      await expect(
+        canUseTool(
+          "Skill",
+          { skill: "room-management" },
+          {
+            signal: new AbortController().signal,
+            toolUseID: "orchestration-skill",
+          },
+        ),
+      ).resolves.toMatchObject({
+        behavior: "deny",
+        message: expect.stringContaining("Skill not available"),
+      });
+      await expect(session.startTurn("/room-management create room")).rejects.toThrow(
+        /Skill not available/u,
+      );
+      await expect(
+        session.startTurn([
+          { type: "text", text: "/room-management create room" },
+          { type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+        ]),
+      ).rejects.toThrow(/Skill not available/u);
+      await expect(session.setMode("bypassPermissions")).rejects.toThrow(/not available for role/u);
+      await expect(session.startTurn("/context")).resolves.toMatchObject({
+        turnId: expect.any(String),
+      });
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("Peer launch guardrails disable Claude web search tools", async () => {
+    const { queryFactory } = createQueryMock();
+    const client = new ClaudeAgentClient({
+      logger,
+      queryFactory,
+      resolveBinary: async () => "/test/claude/bin",
+    });
+    const session = await client.createSession(
+      {
+        provider: "claude",
+        cwd: process.cwd(),
+        modeId: "default",
+      },
+      {
+        env: { OVERMIND_ROLE: "peer", CLAUDE_CONFIG_DIR: "/isolated/peer" },
+        skillPolicy: { allowed: ["code_writer"], denied: ["web_search"] },
+      },
+    );
+    try {
+      await (session as unknown as { ensureQuery(): Promise<unknown> }).ensureQuery();
+      expect(queryFactory.mock.calls[0]?.[0].options).toMatchObject({
+        disallowedTools: expect.arrayContaining(["WebSearch", "WebFetch", "Task", "Agent"]),
+      });
+    } finally {
+      await session.close();
+    }
+  });
+
   test("lists fast mode only for supported Opus models", async () => {
     const client = new ClaudeAgentClient({ logger, resolveBinary: async () => "/test/claude/bin" });
 
